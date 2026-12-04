@@ -15,8 +15,21 @@ use crate::{
     },
 };
 
+/// Height of the Edit / Split / Preview bar above editable source: a 22px option, 2px padding on
+/// each side, and 4px below. Overlays anchored to the first source line offset by this.
+pub(crate) const MODE_BAR_HEIGHT: f32 = 30.;
+
 impl EditorPane {
     /// The mode this note shows: the app-wide choice, or Preview while the note is read-only.
+    /// Space the mode bar takes above the first source line; zero for rich or read-only editors.
+    pub fn mode_bar_height(&self) -> gpui::Pixels {
+        px(if self.source && !self.read_only {
+            MODE_BAR_HEIGHT
+        } else {
+            0.
+        })
+    }
+
     pub(in crate::editor) fn view_mode(&self, cx: &App) -> ViewMode {
         if self.read_only {
             ViewMode::Preview
@@ -56,52 +69,64 @@ impl EditorPane {
             .w_full()
             .when(!self.read_only, |view| {
                 view.child(
-                    div().flex().justify_end().px_3().pb_1().child(
-                        div()
-                            .id("note-view-mode")
-                            .a11y_group(gpui::Role::Group, "View")
-                            .flex()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(radius::FULL)
-                            .bg(colors.muted)
-                            .children(ViewMode::ALL.into_iter().map(|option| {
-                                let on = option == mode;
-                                div()
-                                    .id(option.label())
-                                    .a11y_button(option.label())
-                                    .aria_toggled(crate::ui::a11y::toggled(on))
-                                    .a11y_press(cx, move |this, _, cx| {
-                                        ViewModes::choose(option, &this.context.runtime, cx);
-                                    })
-                                    .h(px(22.))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(radius::FULL)
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .when_else(
-                                        on,
-                                        |view| {
-                                            view.bg(colors.background).text_color(colors.foreground)
-                                        },
-                                        |view| {
-                                            view.text_color(colors.muted_foreground)
-                                                .hover(|style| style.text_color(colors.foreground))
-                                        },
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
+                    div()
+                        .flex()
+                        .justify_end()
+                        .items_start()
+                        .h(px(MODE_BAR_HEIGHT))
+                        .px_3()
+                        .child(
+                            div()
+                                .id("note-view-mode")
+                                .a11y_group(gpui::Role::Group, "View")
+                                .flex()
+                                .gap(px(2.))
+                                .p(px(2.))
+                                .rounded(radius::FULL)
+                                .bg(colors.muted)
+                                .children(ViewMode::ALL.into_iter().map(|option| {
+                                    let on = option == mode;
+                                    div()
+                                        .id(option.label())
+                                        .a11y_button(option.label())
+                                        .aria_toggled(crate::ui::a11y::toggled(on))
+                                        .a11y_press(cx, move |this, _, cx| {
                                             ViewModes::choose(option, &this.context.runtime, cx);
-                                            this.focus.focus(window, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(option.label())
-                            })),
-                    ),
+                                        })
+                                        .h(px(22.))
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(radius::FULL)
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .when_else(
+                                            on,
+                                            |view| {
+                                                view.bg(colors.background)
+                                                    .text_color(colors.foreground)
+                                            },
+                                            |view| {
+                                                view.text_color(colors.muted_foreground).hover(
+                                                    |style| style.text_color(colors.foreground),
+                                                )
+                                            },
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                ViewModes::choose(
+                                                    option,
+                                                    &this.context.runtime,
+                                                    cx,
+                                                );
+                                                this.focus.focus(window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(option.label())
+                                })),
+                        ),
                 )
             })
             .child(
