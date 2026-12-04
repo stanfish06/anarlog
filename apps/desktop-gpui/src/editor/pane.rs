@@ -330,6 +330,8 @@ pub struct EditorPane {
     synced_line: Option<usize>,
     /// The mode last rendered; the preview opens at the editor's reading position.
     shown_mode: Option<ViewMode>,
+    /// Attachment images handed to the preview, by id, with the preview generation they came from.
+    preview_images: HashMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -642,6 +644,7 @@ impl EditorPane {
             preview_drives: false,
             synced_line: None,
             shown_mode: None,
+            preview_images: HashMap::new(),
         }
     }
 
@@ -1018,6 +1021,7 @@ impl EditorPane {
             preview_drives: false,
             synced_line: None,
             shown_mode: None,
+            preview_images: HashMap::new(),
         }
     }
 

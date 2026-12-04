@@ -1,7 +1,10 @@
 //! JS equivalent: https://github.com/syntax-tree/mdast-util-to-markdown/blob/main/lib/handle/inline-code.js
 
 use super::Handle;
-use crate::state::{Info, State};
+use crate::{
+    construct_name::ConstructName,
+    state::{Info, State},
+};
 use alloc::{format, string::String};
 use markdown::{
     mdast::{InlineCode, Node},
@@ -62,6 +65,11 @@ impl Handle for InlineCode {
                     value.replace_range(position..m.start() + 1, " ");
                 }
             }
+        }
+
+        // GFM splits table rows on `|` before parsing code, so pipes need escaping even here.
+        if state.stack.contains(&ConstructName::TableCell) {
+            value = value.replace('|', "\\|");
         }
 
         Ok(format!("{}{}{}", sequence, value, sequence))

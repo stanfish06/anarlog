@@ -1,5 +1,5 @@
 pub mod accessibility;
-mod app_link;
+pub(crate) mod app_link;
 mod attachments;
 mod clipboard;
 pub mod comment_anchors;

@@ -442,9 +442,10 @@ impl ViewModes {
 async fn stored_settings(
     runtime: &RuntimeHandle,
 ) -> desktop_runtime::Result<crate::product::settings::Snapshot> {
-    // A one-shot read: a watch left subscribed by a dropped task would block runtime shutdown.
-    let rows = crate::product::settings::read(runtime)?.receive().await?;
-    crate::product::settings::decode(&rows)
+    let watch = crate::product::settings::watch(runtime)?.receive().await?;
+    let decoded = crate::product::settings::decode(&watch.snapshots.borrow().rows);
+    let _ = watch.unsubscribe().await;
+    decoded
 }
 
 pub(super) async fn stored_view_mode(

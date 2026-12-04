@@ -68,7 +68,13 @@ impl Handle for ListItem {
 
         state.enter(ConstructName::ListItem);
 
-        let value = state.container_flow(node)?;
+        let mut value = state.container_flow(node)?;
+        // GFM task list item: the checkbox opens the first paragraph.
+        if let Some(checked) = self.checked {
+            if matches!(self.children.first(), None | Some(Node::Paragraph(_))) {
+                value.insert_str(0, if checked { "[x] " } else { "[ ] " });
+            }
+        }
         let value = state.indent_lines(&value, |line, index, blank| {
             if index > 0 {
                 if blank {

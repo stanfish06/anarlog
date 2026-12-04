@@ -6,8 +6,9 @@ use gpui::{
 
 use super::EditorPane;
 use crate::{
+    contracts::EditorEvent,
     editor::source::{self, ViewMode, ViewModes},
-    markdown_preview::MarkdownPreview,
+    markdown_preview::{MarkdownPreview, PreviewScrolled},
     ui::{
         a11y::Accessible,
         theme::{radius, theme},
@@ -139,15 +140,6 @@ impl EditorPane {
                                 .on_mouse_move(cx.listener(|this, _, _, _| {
                                     this.preview_drives = true;
                                 }))
-                                // The preview applies a wheel scroll during the frame; read its
-                                // new top line after that frame.
-                                .on_scroll(cx.listener(|this, _, window, cx| {
-                                    this.preview_drives = true;
-                                    let weak = cx.weak_entity();
-                                    window.on_next_frame(move |_, cx| {
-                                        let _ = weak.update(cx, |this, cx| this.sync_source(cx));
-                                    });
-                                }))
                                 // A click in the preview keeps keyboard focus for the mode keys
                                 // but must not move the source caret.
                                 .on_mouse_down(
@@ -171,13 +163,26 @@ impl EditorPane {
             Some(preview) => preview.clone(),
             None => {
                 let preview = cx.new(MarkdownPreview::new);
-                // A preview that notifies on its own scrolling drives the source when it leads.
-                cx.observe(&preview, |this, _, cx| this.sync_source(cx))
-                    .detach();
+                cx.subscribe(&preview, |this, _, _: &PreviewScrolled, cx| {
+                    this.sync_source(cx)
+                })
+                .detach();
+                // Attachment ids are known once a render lands.
+                cx.observe(&preview, |this, preview, cx| {
+                    this.feed_preview_images(&preview, cx)
+                })
+                .detach();
+                // Links, attachments and mentions clicked in the preview act as in the editor.
+                cx.subscribe(&preview, |_, _, event: &EditorEvent, cx| {
+                    cx.emit(event.clone())
+                })
+                .detach();
                 self.preview = Some(preview.clone());
+                self.preview_images.clear();
                 preview
             }
         };
+        self.feed_preview_images(&preview, cx);
         if let Some(model) = &self.model
             && !self
                 .preview_root
@@ -189,6 +194,40 @@ impl EditorPane {
             preview.update(cx, |preview, cx| preview.set_source(text.into(), cx));
         }
         preview
+    }
+
+    /// Resolves the attachment images the preview shows through the pane's attachment service and
+    /// hands each one over once per resolution.
+    fn feed_preview_images(&mut self, preview: &Entity<MarkdownPreview>, cx: &mut Context<Self>) {
+        let generation = self.attachment_generation();
+        for id in preview.read(cx).attachment_ids() {
+            let cached = self.attachment_previews.get(&id).map(|cached| {
+                let image = cached
+                    .result
+                    .as_ref()
+                    .ok()
+                    .filter(|preview| preview.mime.starts_with("image/"))
+                    .map(|preview| preview.path.as_ref().clone());
+                (cached.generation, image)
+            });
+            if cached
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached < generation)
+            {
+                self.request_attachment_preview(id.clone(), false, cx);
+            }
+            let Some((cached, Some(path))) = cached else {
+                continue;
+            };
+            if self.preview_images.get(&id) == Some(&cached) {
+                continue;
+            }
+            let source = gpui::ImageSource::from(path);
+            self.preview_images.insert(id.clone(), cached);
+            preview.update(cx, |preview, cx| {
+                preview.set_attachment_image(id, source, cx)
+            });
+        }
     }
 
     /// The source line at the top of the editor viewport (one list item per line).

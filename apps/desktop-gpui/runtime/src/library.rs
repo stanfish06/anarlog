@@ -541,72 +541,68 @@ impl RuntimeHandle {
         })
     }
 
+    /// Saves `input.body` as a ProseMirror JSON document.
     pub fn save_document(&self, input: SaveDocument) -> Result<Reply<DocumentSnapshot>> {
+        self.save(input, "prosemirror_json")
+    }
+
+    /// Saves `input.body` as Markdown, converting the stored row to `body_format = 'markdown'`.
+    /// Content that originates as Markdown (AI output, proposals) is stored as written instead of
+    /// going through a lossy TipTap conversion. Blank Markdown is stored as the empty ProseMirror
+    /// doc: shipping builds share the database and refuse to open an empty Markdown body.
+    pub fn save_markdown_document(&self, input: SaveDocument) -> Result<Reply<DocumentSnapshot>> {
+        if input.body.trim().is_empty() {
+            return self.save(
+                SaveDocument {
+                    body: EMPTY_PROSEMIRROR_DOC.into(),
+                    ..input
+                },
+                "prosemirror_json",
+            );
+        }
+        self.save(input, "markdown")
+    }
+
+    fn save(&self, input: SaveDocument, format: &'static str) -> Result<Reply<DocumentSnapshot>> {
         if input.body.len() > MAX_DOCUMENT_BYTES {
             return Err(ServiceError::Unsupported(
                 "Document exceeds the 16 MiB save limit; original preserved.".into(),
             ));
         }
         self.submit(move |services| async move {
-            let body: serde_json::Value = serde_json::from_str(&input.body).map_err(failure)?;
-            if body.get("type").and_then(serde_json::Value::as_str) != Some("doc") {
-                return Err(ServiceError::Unsupported(
-                    "Expected a ProseMirror doc root.".into(),
-                ));
+            if !matches!(input.base.body_format.as_ref(), "prosemirror_json" | "markdown") {
+                return Err(ServiceError::Unsupported("Document format is read-only.".into()));
             }
-            store_document(&services, input, "prosemirror_json").await
+            if format == "prosemirror_json" {
+                let body: serde_json::Value = serde_json::from_str(&input.body).map_err(failure)?;
+                if body.get("type").and_then(serde_json::Value::as_str) != Some("doc") {
+                    return Err(ServiceError::Unsupported("Expected a ProseMirror doc root.".into()));
+                }
+            }
+            if input.base.is_unsaved() {
+                // Shipping's memo upsert, restricted so it can only create: a live memo that
+                // appeared meanwhile (or a document of another session with this id) is a
+                // conflict, never overwritten.
+                let row = services.executor.execute(
+                    "INSERT INTO session_documents (id, workspace_id, session_id, kind, body_format, body, created_by, updated_by) SELECT ?, workspace_id, id, 'note', ?, ?, owner_user_id, owner_user_id FROM sessions WHERE id = ? AND deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM session_documents WHERE session_id = sessions.id AND kind = 'note' AND deleted_at IS NULL) ON CONFLICT(id) DO UPDATE SET kind = 'note', body_format = excluded.body_format, body = excluded.body, updated_by = excluded.updated_by, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), deleted_at = NULL WHERE session_documents.deleted_at IS NOT NULL AND session_documents.session_id = excluded.session_id RETURNING id, session_id, body_format, body, updated_at".into(),
+                    vec![json!(input.base.id), json!(format), json!(input.body), json!(input.base.session_id)],
+                ).await.map_err(failure)?.into_iter().next().ok_or(ServiceError::Conflict)?;
+                let mut snapshot: DocumentSnapshot =
+                    serde_json::from_value(row).map_err(failure)?;
+                snapshot.observed_seq =
+                    Some(services.observe_document(&snapshot.id, &snapshot.session_id));
+                return Ok(snapshot);
+            }
+            let row = services.executor.execute(
+                "UPDATE session_documents SET body = ?, body_format = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND session_id = ? AND body = ? AND body_format = ? AND updated_at = ? AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM sessions WHERE id = session_documents.session_id AND deleted_at IS NULL) RETURNING id, session_id, body_format, body, updated_at".into(),
+                vec![json!(input.body), json!(format), json!(input.base.id), json!(input.base.session_id), json!(input.base.body), json!(input.base.body_format), json!(input.base.updated_at)],
+            ).await.map_err(failure)?.into_iter().next().ok_or(ServiceError::Conflict)?;
+            let mut snapshot: DocumentSnapshot = serde_json::from_value(row).map_err(failure)?;
+            snapshot.observed_seq =
+                Some(services.observe_document(&snapshot.id, &snapshot.session_id));
+            Ok(snapshot)
         })
     }
-
-    /// Saves `input.body` as Markdown text (`body_format = 'markdown'`), whatever the base's
-    /// format: notes edited as Markdown source switch format on their first save.
-    pub fn save_markdown_document(&self, input: SaveDocument) -> Result<Reply<DocumentSnapshot>> {
-        if input.body.len() > MAX_DOCUMENT_BYTES {
-            return Err(ServiceError::Unsupported(
-                "Document exceeds the 16 MiB save limit; original preserved.".into(),
-            ));
-        }
-        self.submit(
-            move |services| async move { store_document(&services, input, "markdown").await },
-        )
-    }
-}
-
-/// The CAS write behind both save formats: an unsaved memo is created (never replacing one that
-/// appeared meanwhile); a stored document is updated only if it still holds `input.base`.
-async fn store_document(
-    services: &Services,
-    input: SaveDocument,
-    format: &'static str,
-) -> Result<DocumentSnapshot> {
-    // Other stored formats are shown read-only and never overwritten.
-    if !matches!(
-        input.base.body_format.as_ref(),
-        "prosemirror_json" | "markdown"
-    ) {
-        return Err(ServiceError::Unsupported(
-            "Document format is read-only.".into(),
-        ));
-    }
-    if input.base.is_unsaved() {
-        // Shipping's memo upsert, restricted so it can only create: a live memo that
-        // appeared meanwhile (or a document of another session with this id) is a
-        // conflict, never overwritten.
-        let row = services.executor.execute(
-            "INSERT INTO session_documents (id, workspace_id, session_id, kind, body_format, body, created_by, updated_by) SELECT ?, workspace_id, id, 'note', ?, ?, owner_user_id, owner_user_id FROM sessions WHERE id = ? AND deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM session_documents WHERE session_id = sessions.id AND kind = 'note' AND deleted_at IS NULL) ON CONFLICT(id) DO UPDATE SET kind = 'note', body_format = excluded.body_format, body = excluded.body, updated_by = excluded.updated_by, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), deleted_at = NULL WHERE session_documents.deleted_at IS NOT NULL AND session_documents.session_id = excluded.session_id RETURNING id, session_id, body_format, body, updated_at".into(),
-            vec![json!(input.base.id), json!(format), json!(input.body), json!(input.base.session_id)],
-        ).await.map_err(failure)?.into_iter().next().ok_or(ServiceError::Conflict)?;
-        let mut snapshot: DocumentSnapshot = serde_json::from_value(row).map_err(failure)?;
-        snapshot.observed_seq = Some(services.observe_document(&snapshot.id, &snapshot.session_id));
-        return Ok(snapshot);
-    }
-    let row = services.executor.execute(
-        "UPDATE session_documents SET body = ?, body_format = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND session_id = ? AND body = ? AND body_format = ? AND updated_at = ? AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM sessions WHERE id = session_documents.session_id AND deleted_at IS NULL) RETURNING id, session_id, body_format, body, updated_at".into(),
-        vec![json!(input.body), json!(format), json!(input.base.id), json!(input.base.session_id), json!(input.base.body), json!(input.base.body_format), json!(input.base.updated_at)],
-    ).await.map_err(failure)?.into_iter().next().ok_or(ServiceError::Conflict)?;
-    let mut snapshot: DocumentSnapshot = serde_json::from_value(row).map_err(failure)?;
-    snapshot.observed_seq = Some(services.observe_document(&snapshot.id, &snapshot.session_id));
-    Ok(snapshot)
 }
 
 async fn load_document_observation_inner(

@@ -327,10 +327,10 @@ pub fn decode(rows: &[Value]) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
-fn query() -> (String, Vec<Value>) {
+pub fn watch(runtime: &RuntimeHandle) -> Result<Reply<QueryWatch>> {
     let mut keys: Vec<&str> = definitions().iter().map(|def| def.key.as_str()).collect();
     keys.extend([LEGACY_SETTINGS, LEGACY_MAIN, BINDING]);
-    (
+    runtime.watch_query(
         format!(
             "SELECT id, CASE WHEN length(CAST(value_json AS BLOB)) <= {MAX_VALUE_BYTES} THEN value_json END AS value_json,
              length(CAST(value_json AS BLOB)) > {MAX_VALUE_BYTES} AS oversized, 0 AS source_rank
@@ -345,17 +345,6 @@ fn query() -> (String, Vec<Value>) {
         ),
         vec![json!(json!(keys).to_string())],
     )
-}
-
-pub fn watch(runtime: &RuntimeHandle) -> Result<Reply<QueryWatch>> {
-    let (sql, params) = query();
-    runtime.watch_query(sql, params)
-}
-
-/// One-shot read of the rows [`watch`] would deliver, for callers that need no updates.
-pub fn read(runtime: &RuntimeHandle) -> Result<Reply<Vec<Value>>> {
-    let (sql, params) = query();
-    runtime.read_rows(sql, params)
 }
 
 pub fn save(

@@ -160,6 +160,15 @@ impl<'a> Unsafe<'a> {
                 vec![],
                 false,
             ),
+            // markdown-rs drops a `#` that opens heading content (`## #1` reads as `1`).
+            Self::new(
+                '#',
+                "#[\t ]".into(),
+                None,
+                vec![ConstructName::HeadingAtx],
+                vec![],
+                false,
+            ),
             Self::new(
                 '&',
                 None,
@@ -310,6 +319,57 @@ impl<'a> Unsafe<'a> {
                 false,
             ),
             Self::new('~', None, None, vec![], vec![], true),
+            // GFM strikethrough. JS: <https://github.com/syntax-tree/mdast-util-gfm-strikethrough>.
+            Self::new(
+                '~',
+                None,
+                None,
+                vec![ConstructName::Phrasing],
+                full_phrasing_spans.clone(),
+                false,
+            ),
+            // `==highlight==` from the note editors: a literal `==` must not pair up.
+            Self::new(
+                '=',
+                "=".into(),
+                None,
+                vec![ConstructName::Phrasing],
+                full_phrasing_spans.clone(),
+                false,
+            ),
+            Self::new(
+                '=',
+                None,
+                "=".into(),
+                vec![ConstructName::Phrasing],
+                full_phrasing_spans.clone(),
+                false,
+            ),
+            // GFM table. JS: <https://github.com/syntax-tree/mdast-util-gfm-table>.
+            Self::new(
+                '|',
+                None,
+                None,
+                vec![ConstructName::TableCell],
+                vec![],
+                false,
+            ),
+            Self::new(
+                '\r',
+                None,
+                None,
+                vec![ConstructName::TableCell],
+                vec![],
+                false,
+            ),
+            Self::new(
+                '\n',
+                None,
+                None,
+                vec![ConstructName::TableCell],
+                vec![],
+                false,
+            ),
             Self::new(
                 '$',
                 None,

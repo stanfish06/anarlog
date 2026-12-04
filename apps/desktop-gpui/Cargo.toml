@@ -44,6 +44,7 @@ anlg-listener2-core = { path = "../../crates/listener2-core", package = "listene
 anlg-local-llm-core = { path = "../../crates/local-llm-core", package = "local-llm-core" }
 anlg-local-model = { path = "../../crates/local-model", package = "local-model" }
 anlg-local-stt-core = { path = "../../crates/local-stt-core", package = "local-stt-core" }
+anlg-markdown-render = { path = "../../crates/markdown-render", package = "markdown-render" }
 anlg-meeting-import = { path = "../../crates/meeting-import", package = "meeting-import" }
 anlg-model-downloader = { path = "../../crates/model-downloader", package = "model-downloader" }
 anlg-notification-interface = { path = "../../crates/notification-interface", package = "notification-interface" }
@@ -132,6 +133,7 @@ anlg-listener2-core = { workspace = true }
 anlg-local-llm-core = { workspace = true }
 anlg-local-model = { workspace = true }
 anlg-local-stt-core = { workspace = true }
+anlg-markdown-render = { workspace = true }
 anlg-meeting-import = { workspace = true }
 anlg-model-downloader = { workspace = true }
 anlg-notification-interface = { workspace = true }
