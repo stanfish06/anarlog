@@ -4899,15 +4899,10 @@ impl EditorPane {
         let local = model.document.clone();
         let ancestor = journal.base();
         if self.source {
-            let title = self.title.clone();
             let (ancestor_body, remote_body) = (ancestor.clone(), remote.clone());
             let job = cx.background_executor().spawn(async move {
                 let stored = |snapshot: &DocumentSnapshot| {
-                    markdown_source::stored_markdown(
-                        &snapshot.body_format,
-                        &snapshot.body,
-                        title.as_deref(),
-                    )
+                    markdown_source::stored_markdown(&snapshot.body_format, &snapshot.body, None)
                 };
                 let merged = markdown_source::merge_lines(
                     &stored(&ancestor_body)?,
@@ -7407,9 +7402,11 @@ pub(super) fn stored_document(
     body: Arc<str>,
     title: Option<&str>,
 ) -> Result<Document, String> {
+    // Source notes show the stored Markdown as-is: no injected title line, so opening a note
+    // never makes it differ from what is stored and nothing saves until the user edits.
     if source {
         return markdown_source::source_document(&markdown_source::stored_markdown(
-            format, &body, title,
+            format, &body, None,
         )?);
     }
     let body: Arc<str> = match format {
