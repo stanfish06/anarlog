@@ -236,6 +236,36 @@ pub enum ConstructName {
     ///     ^^^^^
     /// ```
     Strong,
+    /// Strikethrough (GFM).
+    ///
+    /// ```markdown
+    /// > | ~~a~~
+    ///     ^^^^^
+    /// ```
+    Strikethrough,
+    /// Whole table (GFM).
+    ///
+    /// ```markdown
+    /// > | | a |
+    ///     ^^^^^
+    /// > | | - |
+    ///     ^^^^^
+    /// ```
+    Table,
+    /// Table cell (GFM).
+    ///
+    /// ```markdown
+    /// > | | a |
+    ///       ^^^
+    /// ```
+    TableCell,
+    /// Table row (GFM).
+    ///
+    /// ```markdown
+    /// > | | a |
+    ///     ^^^^^
+    /// ```
+    TableRow,
     /// Title using single quotes (occurs in definition, image, link).
     ///
     /// ```markdown

@@ -18,7 +18,3 @@ impl Handle for Html {
         Ok(self.value.clone())
     }
 }
-
-pub fn peek_html() -> char {
-    '<'
-}
