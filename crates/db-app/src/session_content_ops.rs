@@ -67,13 +67,14 @@ pub async fn update_title_document(
     Ok(result.rows_affected())
 }
 
+/// Replaces a summary with Markdown `next_body`, whatever format it was stored in.
 pub async fn update_summary_document(
     conn: &mut SqliteConnection,
     update: SessionDocumentBodyUpdate<'_>,
 ) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE session_documents
-         SET body = ?, body_format = 'prosemirror_json', updated_at = ?
+         SET body = ?, body_format = 'markdown', updated_at = ?
          WHERE id = ?
            AND session_id = ?
            AND kind IN ('summary', 'template_output')
