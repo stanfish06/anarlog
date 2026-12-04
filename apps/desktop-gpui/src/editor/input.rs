@@ -7,6 +7,7 @@ use gpui::{
 use super::{
     EditorPane, clipboard,
     model::{EditorModel, Selection},
+    source::{ViewMode, ViewModes},
 };
 use crate::ui::caret::Caret;
 
@@ -20,6 +21,36 @@ impl EditorPane {
         Caret::reset_entity(&self.caret, cx);
         let raw_key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+
+        if self.source {
+            self.preview_drives = false;
+            // Cmd+E: Preview or back to the last editing mode; Cmd+\: Split or Edit. A
+            // read-only note stays in Preview and leaves the keys to the app.
+            if modifiers.secondary(cx) && !modifiers.alt && !modifiers.shift && !self.read_only {
+                let modes = ViewModes::get(cx);
+                let next = match raw_key {
+                    "e" => Some(modes.toggled_preview()),
+                    "\\" => Some(modes.toggled_split()),
+                    _ => None,
+                };
+                if let Some(mode) = next {
+                    ViewModes::choose(mode, &self.context.runtime, cx);
+                    if mode != ViewMode::Preview {
+                        self.focus.focus(window, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+            }
+            // The source is hidden in Preview: typing would edit text nobody sees.
+            if self.view_mode(cx) == ViewMode::Preview {
+                if raw_key == "escape" {
+                    self.init.return_focus.focus(window, cx);
+                }
+                return;
+            }
+        }
 
         // Escape cancels an active image resize without committing.
         if self.resize.is_some() && raw_key == "escape" {
@@ -141,7 +172,12 @@ impl EditorPane {
             }
         }
 
-        if raw_key == "k" && modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt {
+        if raw_key == "k"
+            && modifiers.secondary(cx)
+            && !modifiers.shift
+            && !modifiers.alt
+            && !self.source
+        {
             if !self.read_only {
                 self.open_link_editor(window, cx);
             }
@@ -228,10 +264,11 @@ impl EditorPane {
                                 item.metadata().cloned()
                             };
                             self.paste(text, metadata, !modifiers.shift, cx);
-                        } else if let Some(gpui::ClipboardEntry::Image(image)) = item
-                            .entries()
-                            .iter()
-                            .find(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
+                        } else if !self.source
+                            && let Some(gpui::ClipboardEntry::Image(image)) = item
+                                .entries()
+                                .iter()
+                                .find(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
                         {
                             self.paste_image(image.clone(), cx);
                             cx.notify();
@@ -285,6 +322,7 @@ impl EditorPane {
 
         // Shift+Tab outside list/table on first block -> focus Title at end.
         if raw_key == "tab"
+            && !self.source
             && modifiers.shift
             && !modifiers.control
             && !modifiers.alt
@@ -357,8 +395,21 @@ impl EditorPane {
             self.preferred_x = None;
         }
 
+        // Markdown source has no marks or blocks: formatting chords are left to the app.
+        if self.source
+            && modifiers.secondary(cx)
+            && key.chars().count() == 1
+            && !matches!(key, "z" | "y" | "a")
+        {
+            return;
+        }
+
         // Alt+ArrowUp / Alt+ArrowDown: reorder list items (parity with keymap.ts).
-        if modifiers.alt && !modifiers.secondary(cx) && matches!(raw_key, "up" | "down") {
+        if modifiers.alt
+            && !self.source
+            && !modifiers.secondary(cx)
+            && matches!(raw_key, "up" | "down")
+        {
             if let Some(model) = &mut self.model {
                 let before = model.revision;
                 let result = model.move_list_item(raw_key == "up").map(|_| ());
@@ -370,6 +421,7 @@ impl EditorPane {
         }
 
         let supports_underline = self.supports_mark("underline");
+        let source = self.source;
         let Some(model) = &mut self.model else {
             return;
         };
@@ -649,7 +701,7 @@ impl EditorPane {
                 model.backspace_smart(allow_undo_rule)
             }
             "delete" => model.delete(true),
-            "enter" if !modifiers.shift => {
+            "enter" if !modifiers.shift || source => {
                 self.wrap_end = false;
                 model.split_block()
             }
@@ -657,6 +709,7 @@ impl EditorPane {
                 self.wrap_end = false;
                 model.insert_inline_atom("hardBreak", Default::default())
             }
+            "tab" if source => super::source::indent_lines(model, modifiers.shift),
             "tab" => {
                 if model.is_in_table() {
                     model.table_move(!modifiers.shift)
@@ -776,7 +829,11 @@ impl EntityInputHandler for EditorPane {
         let range = range
             .or_else(|| model.marked_range())
             .unwrap_or_else(|| model.selection.range());
-        let result = model.type_text(range, text);
+        let result = if self.source {
+            super::source::insert_text(model, range, text)
+        } else {
+            model.type_text(range, text)
+        };
         if result.is_ok() {
             model.commit_composition();
         }

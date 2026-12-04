@@ -5,7 +5,7 @@ use std::sync::Arc;
 use desktop_runtime::{DocumentSnapshot, ServiceError};
 use gpui::{Context, Task};
 
-use super::{DocumentLifecycle, EditorPane, SyncState, normalize_stored_prosemirror, with_title};
+use super::{DocumentLifecycle, EditorPane, SyncState, stored_document};
 use crate::editor::{document::Document, model::EditorModel};
 
 impl EditorPane {
@@ -125,15 +125,9 @@ impl EditorPane {
         format: Arc<str>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Document, String>> {
-        let title = self.title.clone();
-        cx.background_executor().spawn(async move {
-            let body: Arc<str> = match format.as_ref() {
-                "prosemirror_json" => normalize_stored_prosemirror(body),
-                "markdown" => anlg_tiptap::md_to_tiptap_json(&body)?.to_string().into(),
-                format => return Err(format!("Unsupported stored format: {format}")),
-            };
-            Document::parse(with_title(body, title.as_deref()))
-        })
+        let (title, source) = (self.title.clone(), self.source);
+        cx.background_executor()
+            .spawn(async move { stored_document(source, &format, body, title.as_deref()) })
     }
 
     fn replace_model(
@@ -255,7 +249,7 @@ mod tests {
                 document,
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -404,7 +398,7 @@ mod tests {
                 document,
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -479,7 +473,7 @@ mod tests {
                 document,
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -568,7 +562,7 @@ mod tests {
                 document,
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -665,7 +659,7 @@ mod tests {
                 document,
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -850,7 +844,7 @@ mod tests {
                 document,
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -988,7 +982,7 @@ mod tests {
         };
         let window_a = cx.add_window(|window, cx| {
             let return_focus = cx.focus_handle();
-            let mut pane = EditorPane::new(
+            let mut pane = EditorPane::rich(
                 context_a,
                 EditorInit {
                     session_id: session_a,
@@ -1052,7 +1046,7 @@ mod tests {
             runtime: runtime.clone(),
         };
         let window_b = cx.add_window(|window, cx| {
-            let mut pane = EditorPane::new(
+            let mut pane = EditorPane::rich(
                 context_b,
                 EditorInit {
                     session_id: session_b,
@@ -1131,7 +1125,7 @@ mod tests {
         };
         let window_c = cx.add_window(|window, cx| {
             let return_focus = cx.focus_handle();
-            let mut pane = EditorPane::new(
+            let mut pane = EditorPane::rich(
                 context_c,
                 EditorInit {
                     session_id: session_c,
@@ -1263,7 +1257,7 @@ mod tests {
                 document: r1.clone(),
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -1443,7 +1437,7 @@ mod tests {
                 document: initial,
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -1562,7 +1556,7 @@ mod tests {
                 document: r0.clone(),
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -1725,7 +1719,7 @@ mod tests {
                 document: initial_a.clone(),
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -1890,7 +1884,7 @@ mod tests {
                 document: initial.clone(),
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -2122,7 +2116,7 @@ mod tests {
                 document: initial_a.clone(),
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -2270,7 +2264,7 @@ mod tests {
                     document: unsaved,
                     return_focus: cx.focus_handle(),
                 };
-                EditorPane::new(context, init, window, cx)
+                EditorPane::rich(context, init, window, cx)
             });
             let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
             wait(cx, "load unsaved memo", |cx| {
@@ -2409,7 +2403,7 @@ mod tests {
                 document: initial,
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {
@@ -2570,7 +2564,7 @@ mod tests {
                 document: DocumentSnapshot::unsaved_note(session_1),
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context.clone(), init, window, cx)
+            EditorPane::rich(context.clone(), init, window, cx)
         });
         let editor_1 = window_1.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load unsaved memo 1", |cx| {
@@ -2656,7 +2650,7 @@ mod tests {
                 document: DocumentSnapshot::unsaved_note(session_2),
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor_2 = window_2.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load unsaved memo 2", |cx| {
@@ -2773,7 +2767,7 @@ mod tests {
                 document: initial.clone(),
                 return_focus: cx.focus_handle(),
             };
-            EditorPane::new(context, init, window, cx)
+            EditorPane::rich(context, init, window, cx)
         });
         let editor = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         wait(cx, "load", |cx| {

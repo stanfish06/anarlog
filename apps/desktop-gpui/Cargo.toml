@@ -185,6 +185,8 @@ sentry = { workspace = true, features = ["tracing"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# Line diffs for merging concurrent Markdown note edits.
+similar = "=2.7.0"
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "sqlite-unbundled"] }
 sys-locale = { workspace = true }
 tar = "=0.4.46"

@@ -1,4 +1,5 @@
 mod conflict;
+mod source_view;
 
 use std::{
     cell::{Cell, RefCell},
@@ -37,10 +38,12 @@ use super::{
     model::{EditorModel, Selection},
     persistence::{ApplyMergeOutcome, Flush, JournalStatus, RebaseOutcome, SaveEvent, SaveJournal},
     sequence::Measured,
+    source::{self as markdown_source, ViewMode, ViewModes},
     surface::{self, BlockStyle, ProjectedBlock, RowPlace, VisibleLayout},
 };
 use crate::{
     contracts::{EditorEvent, EditorInit, LaneContext},
+    markdown_preview::MarkdownPreview,
     platform::spellcheck::SpellChecker,
     ui::{
         a11y::Accessible,
@@ -316,6 +319,19 @@ pub struct EditorPane {
     pub(super) comment_anchors: Vec<ResolvedCommentAnchor>,
     pub(super) active_comment_id: Option<Arc<str>>,
     can_comment: bool,
+    /// Markdown source editing (notes): one paragraph per line, saved as Markdown text.
+    pub(super) source: bool,
+    preview: Option<Entity<MarkdownPreview>>,
+    /// The document root the preview last rendered.
+    preview_root: Option<super::document::NodeRef>,
+    /// Split-mode scroll sync: the pane under the pointer drives and the other follows.
+    pub(super) preview_drives: bool,
+    /// The top line last synced between the two panes.
+    synced_line: Option<usize>,
+    /// The mode last rendered; the preview opens at the editor's reading position.
+    shown_mode: Option<ViewMode>,
+    /// Attachment images handed to the preview, by id, with the preview generation they came from.
+    preview_images: HashMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -470,7 +486,7 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::create(context, init, None, window, cx)
+        Self::create(context, init, None, true, window, cx)
     }
 
     /// A summary editor: `title` leads the document as its first H1 (added for display
@@ -482,7 +498,18 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::create(context, init, Some(title), window, cx)
+        Self::create(context, init, Some(title), true, window, cx)
+    }
+
+    /// Rich-text editing of a stored document, saved as ProseMirror JSON. Notes open as
+    /// Markdown source through [`Self::new`] and [`Self::titled`].
+    pub fn rich(
+        context: LaneContext,
+        init: EditorInit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::create(context, init, None, false, window, cx)
     }
 
     /// An editor backed by an external persistence layer (such as a shared note edited via
@@ -611,6 +638,13 @@ impl EditorPane {
             comment_anchors: Vec::new(),
             active_comment_id: None,
             can_comment: false,
+            source: false,
+            preview: None,
+            preview_root: None,
+            preview_drives: false,
+            synced_line: None,
+            shown_mode: None,
+            preview_images: HashMap::new(),
         }
     }
 
@@ -618,6 +652,7 @@ impl EditorPane {
         context: LaneContext,
         init: EditorInit,
         title: Option<SharedString>,
+        source: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -735,22 +770,13 @@ impl EditorPane {
                 } else {
                     (snapshot, None)
                 };
-            let body: Arc<str> = match snapshot.body_format.as_ref() {
-                "prosemirror_json" => normalize_stored_prosemirror(snapshot.body.clone()),
-                // Shipping decodes imported Markdown for display; the first edit saves
-                // ProseMirror JSON in its place, as shipping does.
-                "markdown" => anlg_tiptap::md_to_tiptap_json(&snapshot.body)?
-                    .to_string()
-                    .into(),
-                format => {
-                    return Err(format!(
-                        "Unsupported stored format: {format}. Original bytes retained read-only."
-                    ));
-                }
-            };
-            let mut document = Document::parse(with_title(body, display_title.as_deref()))?;
-            document.ensure_image_trailing_paragraphs();
-            let (journal, events) = SaveJournal::start(runtime, snapshot.clone())
+            let document = stored_document(
+                source,
+                &snapshot.body_format,
+                snapshot.body.clone(),
+                display_title.as_deref(),
+            )?;
+            let (journal, events) = SaveJournal::start(runtime, snapshot.clone(), source)
                 .await
                 .map_err(|error| error.to_string())?;
             Ok((document, snapshot, latest_on_load, journal, events))
@@ -894,6 +920,18 @@ impl EditorPane {
         })
         .detach();
         let tracks_share_revisions = title.is_some();
+        let list = ListState::new(0, ListAlignment::Top, px(400.));
+        if source {
+            ViewModes::load(&context.runtime, cx);
+            cx.observe_global::<ViewModes>(|_, cx| cx.notify()).detach();
+            let weak = cx.weak_entity();
+            list.set_scroll_handler(move |_, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.preview_drives = false;
+                    this.sync_preview(cx);
+                });
+            });
+        }
         Self {
             context,
             init,
@@ -910,7 +948,7 @@ impl EditorPane {
                 watch_error: None,
             },
             message: String::new(),
-            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            list,
             list_count: 0,
             projection: HashMap::new(),
             projecting: HashSet::new(),
@@ -921,7 +959,7 @@ impl EditorPane {
             title,
             mention: None,
             mention_results: MentionResults::default(),
-            mention_enabled: true,
+            mention_enabled: !source,
             external_mention_provider: false,
             mention_cancel: None,
             focused: true,
@@ -977,6 +1015,13 @@ impl EditorPane {
             comment_anchors: Vec::new(),
             active_comment_id: None,
             can_comment: false,
+            source,
+            preview: None,
+            preview_root: None,
+            preview_drives: false,
+            synced_line: None,
+            shown_mode: None,
+            preview_images: HashMap::new(),
         }
     }
 
@@ -2227,11 +2272,13 @@ impl EditorPane {
             .is_some_and(|model| super::title::is_pristine(&model.document.root.children))
     }
 
+    /// The document as it is saved: Markdown text for notes, ProseMirror JSON otherwise.
     pub fn document_body(&self) -> Option<String> {
-        self.model
-            .as_ref()
-            .and_then(|model| model.document.serialize().ok())
-            .map(|body| body.to_string())
+        let model = self.model.as_ref()?;
+        if self.source {
+            return Some(markdown_source::source_text(&model.document));
+        }
+        model.document.serialize().ok().map(|body| body.to_string())
     }
 
     pub fn saved_snapshot(&self) -> Option<(u64, DocumentSnapshot)> {
@@ -2248,7 +2295,7 @@ impl EditorPane {
             return;
         };
         let before = model.revision;
-        let result = Document::parse(body.to_string().into())
+        let result = generated_document(self.source, &body.to_string())
             .and_then(|fragment| model.replace_all(fragment));
         self.edited(before, result, cx);
     }
@@ -2275,7 +2322,7 @@ impl EditorPane {
             anchor: 0,
             head: model.document.units(),
         });
-        let result = Document::parse(body.to_owned().into())
+        let result = generated_document(self.source, body)
             .and_then(|fragment| model.insert_slice(fragment, false));
         model.read_only = read_only;
         self.edited(before, result, cx);
@@ -2335,7 +2382,7 @@ impl EditorPane {
         if !unchanged {
             return None;
         }
-        let mut document = Document::parse(body.to_owned().into()).ok()?;
+        let mut document = generated_document(self.source, body).ok()?;
         document.ensure_image_trailing_paragraphs();
         let (revision, allow_underline) = if self.brief_preview_base_model.is_none() {
             let base = self.model.take()?;
@@ -2369,7 +2416,7 @@ impl EditorPane {
             self.install_displayed_model_clean(base, cx);
             return true;
         }
-        let Ok(document) = Document::parse(restore_body.to_owned().into()) else {
+        let Ok(document) = generated_document(self.source, restore_body) else {
             return false;
         };
         self.replace_displayed_document_clean(document, cx)
@@ -2399,7 +2446,7 @@ impl EditorPane {
             Some(previous) => current == previous || self.is_pristine(),
             None => self.is_pristine(),
         };
-        if !unchanged || Document::parse(body.to_owned().into()).is_err() {
+        if !unchanged || generated_document(self.source, body).is_err() {
             return false;
         }
         // Restore the pre-preview model (including its undo/redo stacks) before applying the final
@@ -2408,7 +2455,7 @@ impl EditorPane {
             self.install_displayed_model_clean(base, cx);
         } else if expected_preview.is_some()
             && !self.is_pristine()
-            && let Ok(base_doc) = Document::parse(restore_body.to_owned().into())
+            && let Ok(base_doc) = generated_document(self.source, restore_body)
         {
             self.replace_displayed_document_clean(base_doc, cx);
         }
@@ -2950,7 +2997,8 @@ impl EditorPane {
 
     /// Escape dismisses the open "/" until it is gone, as in shipping.
     pub(super) fn update_slash(&mut self) {
-        self.slash = self.find_slash();
+        // Markdown source has no block commands: "/" is text.
+        self.slash = if self.source { None } else { self.find_slash() };
         if self.slash.is_none() {
             self.slash_dismissed = None;
         } else if self.slash.as_ref().map(|menu| menu.start) == self.slash_dismissed {
@@ -4640,11 +4688,22 @@ impl EditorPane {
         let selection = model.selection;
         let revision = model.revision;
         let source = self.init.document.id.0.clone();
+        let markdown = self.source;
         self.clipboard_generation += 1;
         let generation = self.clipboard_generation;
-        let job = cx
-            .background_executor()
-            .spawn(async move { clipboard::copy(&document, selection, &source) });
+        let job = cx.background_executor().spawn(async move {
+            if markdown {
+                // Markdown source copies as plain text only: a rich slice would paste
+                // paragraphs into another note instead of its Markdown.
+                return Ok(ClipboardItem::new_string(markdown_source::source_slice(
+                    &document,
+                    selection.range(),
+                )));
+            }
+            clipboard::copy(&document, selection, &source).map(|payload| {
+                ClipboardItem::new_string_with_metadata(payload.text, payload.metadata)
+            })
+        });
         cx.spawn(async move |entity, cx| {
             let result = job.await;
             let _ = entity.update(cx, |this, cx| {
@@ -4652,7 +4711,7 @@ impl EditorPane {
                     return;
                 }
                 match result {
-                    Ok(payload) => {
+                    Ok(item) => {
                         if cut {
                             if let Some(model) = &mut this.model {
                                 if model.revision != revision || model.selection != selection {
@@ -4664,20 +4723,12 @@ impl EditorPane {
                                     let deleted = result.is_ok();
                                     this.edited(revision, result, cx);
                                     if deleted {
-                                        cx.write_to_clipboard(
-                                            ClipboardItem::new_string_with_metadata(
-                                                payload.text,
-                                                payload.metadata,
-                                            ),
-                                        );
+                                        cx.write_to_clipboard(item);
                                     }
                                 }
                             }
                         } else {
-                            cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(
-                                payload.text,
-                                payload.metadata,
-                            ));
+                            cx.write_to_clipboard(item);
                         }
                     }
                     Err(error) => this.message = error,
@@ -4709,10 +4760,13 @@ impl EditorPane {
         let source = model.document.original.clone();
         self.clipboard_generation += 1;
         let generation = self.clipboard_generation;
-        let code = model
-            .document
-            .resolve(selection.head)
-            .is_ok_and(|resolved| resolved.node.kind() == "codeBlock");
+        // Markdown source takes plain text, as code does.
+        let markdown = self.source;
+        let code = markdown
+            || model
+                .document
+                .resolve(selection.head)
+                .is_ok_and(|resolved| resolved.node.kind() == "codeBlock");
         let destination = self.init.document.id.0.clone();
         let job = cx.background_executor().spawn(async move {
             // Like ProseMirror, code takes the clipboard's plain text, whatever rich content came
@@ -4750,6 +4804,9 @@ impl EditorPane {
                     cx.notify(); return;
                 }
                 let result = prepared.and_then(|prepared| match prepared {
+                    Prepared::Code(text) if markdown => {
+                        markdown_source::insert_text(model, selection.range(), &text)
+                    }
                     Prepared::Code(text) => model.replace(selection.range(), &text),
                     Prepared::Slice(fragment, open) => model.insert_slice(fragment, open),
                 });
@@ -4841,6 +4898,28 @@ impl EditorPane {
         let remote = external.snapshot;
         let local = model.document.clone();
         let ancestor = journal.base();
+        if self.source {
+            let title = self.title.clone();
+            let (ancestor_body, remote_body) = (ancestor.clone(), remote.clone());
+            let job = cx.background_executor().spawn(async move {
+                let stored = |snapshot: &DocumentSnapshot| {
+                    markdown_source::stored_markdown(
+                        &snapshot.body_format,
+                        &snapshot.body,
+                        title.as_deref(),
+                    )
+                };
+                let merged = markdown_source::merge_lines(
+                    &stored(&ancestor_body)?,
+                    &markdown_source::source_text(&local),
+                    &stored(&remote_body)?,
+                )
+                .ok_or("Both versions changed the same lines. Both revisions retained.")?;
+                markdown_source::source_document(&merged)
+            });
+            self.finish_merge(job, revision, selection, generation, ancestor, remote, cx);
+            return;
+        }
         let base = if ancestor.body_format.as_ref() == "prosemirror_json" {
             normalize_stored_prosemirror(ancestor.body.clone())
         } else {
@@ -4868,6 +4947,22 @@ impl EditorPane {
             document.ensure_image_trailing_paragraphs();
             Ok(document)
         });
+        self.finish_merge(job, revision, selection, generation, ancestor, remote, cx);
+    }
+
+    /// Applies a finished 3-way merge as one saved edit unless the draft, the remote revision
+    /// or the journal's base moved while it ran.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_merge(
+        &mut self,
+        job: gpui::Task<Result<Document, String>>,
+        revision: u64,
+        selection: Selection,
+        generation: u64,
+        ancestor: DocumentSnapshot,
+        remote: DocumentSnapshot,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |entity, cx| {
             let result = job.await;
             let _ = entity.update(cx, |this, cx| {
@@ -5317,7 +5412,12 @@ impl EditorPane {
         }
         self.external_generation += 1;
         let generation = self.external_generation;
-        if snapshot.body_format.as_ref() != "prosemirror_json" {
+        let readable = match snapshot.body_format.as_ref() {
+            "prosemirror_json" => true,
+            "markdown" => self.source,
+            _ => false,
+        };
+        if !readable {
             self.in_flight_external_reload = None;
             self.message = "Unsupported remote format retained; local document unchanged".into();
             self.set_deferred_external(ExternalRevision {
@@ -5340,15 +5440,15 @@ impl EditorPane {
         {
             *ext = in_flight;
         }
-        let body = with_title(
-            normalize_stored_prosemirror(snapshot.body.clone()),
-            self.title.as_deref(),
+        let (source, format, body) = (
+            self.source,
+            snapshot.body_format.clone(),
+            snapshot.body.clone(),
         );
-        let job = cx.background_executor().spawn(async move {
-            let mut document = Document::parse(body)?;
-            document.ensure_image_trailing_paragraphs();
-            Ok(document)
-        });
+        let title = self.title.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { stored_document(source, &format, body, title.as_deref()) });
         cx.spawn(async move |entity, cx| {
             let parsed = job.await;
             let _ = entity.update(cx, |this, cx| {
@@ -5604,6 +5704,11 @@ impl EditorPane {
                 }
             }
         }
+        let body_place = if self.source {
+            RowPlace::Source
+        } else {
+            RowPlace::Body
+        };
         match cached {
             Some(block) if block.grid.is_some() => {
                 let grid = block.grid.as_ref().expect("grid");
@@ -5704,7 +5809,7 @@ impl EditorPane {
                             if is_title(row) {
                                 RowPlace::Title
                             } else {
-                                RowPlace::Body
+                                body_place
                             },
                             placeholder(row).or_else(|| {
                                 (is_title(row) && row.text.is_empty()).then(|| "Untitled".into())
@@ -6539,6 +6644,87 @@ impl Render for EditorPane {
         let weak_select = cx.weak_entity();
         let weak_replace = cx.weak_entity();
         let weak_set_value = cx.weak_entity();
+        let editor_area = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                list(self.list.clone(), move |index, window, cx| {
+                    entity.update(cx, |this, cx| this.render_block(index, window, cx))
+                })
+                .size_full(),
+            )
+            .child(
+                canvas(
+                    move |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let resize_entity = viewport_entity.clone();
+                        viewport_entity.update(cx, |this, cx| {
+                            this.viewport = Some(bounds);
+                            this.finish_pending_attachment_backup_focus(window, cx);
+                            this.finish_reveal(window, cx);
+                            this.finish_find_reveal(window, cx);
+                            this.paint_drop_cursor(window);
+                            // Shipping follows the pointer anywhere in the window
+                            // until release, both during image resize and selection drag.
+                            if this.resize.is_some() {
+                                let moved = resize_entity.clone();
+                                let finished = resize_entity.clone();
+                                window.on_mouse_event(
+                                    move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                                        if phase == DispatchPhase::Bubble {
+                                            moved.update(cx, |this, cx| {
+                                                this.resize_move(event.position.x, cx)
+                                            });
+                                        }
+                                    },
+                                );
+                                window.on_mouse_event(
+                                    move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                                        if phase == DispatchPhase::Bubble {
+                                            finished.update(cx, |this, cx| this.resize_commit(cx));
+                                        }
+                                    },
+                                );
+                            }
+                            if this.dragging {
+                                let drag_moved = resize_entity.clone();
+                                let drag_up = resize_entity.clone();
+                                window.on_mouse_event(
+                                    move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                                        if phase == DispatchPhase::Bubble {
+                                            drag_moved.update(cx, |this, cx| {
+                                                this.handle_drag_move(event, cx)
+                                            });
+                                        }
+                                    },
+                                );
+                                window.on_mouse_event(
+                                    move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                                        if phase == DispatchPhase::Bubble {
+                                            drag_up.update(cx, |this, _| {
+                                                this.dragging = false;
+                                                this.drag_scroll = None;
+                                            });
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        let body = if self.source {
+            self.source_body(editor_area, window, cx)
+        } else {
+            editor_area.into_any_element()
+        };
+        let accepts_input = !self.source || self.view_mode(cx) != ViewMode::Preview;
         let read_only = self.read_only || crate::ui::a11y::is_window_input_blocked(window, cx);
         div()
             .id("native-note-editor")
@@ -6654,23 +6840,26 @@ impl Render for EditorPane {
                     })
             })
             .on_key_down(cx.listener(Self::key))
-            .on_drag_move(cx.listener(
-                |this, event: &gpui::DragMoveEvent<super::drop::SessionDrag>, _, cx| {
-                    this.drag_over(event.event.position, event.bounds, false, false, cx)
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |this, event: &gpui::DragMoveEvent<super::drop::BlockDrag>, _, cx| {
-                    this.drag_over(event.event.position, event.bounds, false, true, cx)
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
-                    let declined = super::drop::note_audio_drop(event.drag(cx).paths());
-                    this.drag_over(event.event.position, event.bounds, declined, true, cx)
-                },
-            ))
-            .when(!self.read_only, |view| {
+            // Markdown source takes no dropped notes, blocks or files.
+            .when(!self.source, |view| {
+                view.on_drag_move(cx.listener(
+                    |this, event: &gpui::DragMoveEvent<super::drop::SessionDrag>, _, cx| {
+                        this.drag_over(event.event.position, event.bounds, false, false, cx)
+                    },
+                ))
+                .on_drag_move(cx.listener(
+                    |this, event: &gpui::DragMoveEvent<super::drop::BlockDrag>, _, cx| {
+                        this.drag_over(event.event.position, event.bounds, false, true, cx)
+                    },
+                ))
+                .on_drag_move(cx.listener(
+                    |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
+                        let declined = super::drop::note_audio_drop(event.drag(cx).paths());
+                        this.drag_over(event.event.position, event.bounds, declined, true, cx)
+                    },
+                ))
+            })
+            .when(!self.read_only && !self.source, |view| {
                 view.on_drop(
                     cx.listener(|this, drag: &super::drop::SessionDrag, window, cx| {
                         this.drop_session(drag, window, cx)
@@ -6683,13 +6872,16 @@ impl Render for EditorPane {
                 ))
             })
             // A single audio file is left to the note, which takes it as the recording.
-            .when(!self.read_only && !self.drop_declined, |view| {
-                view.on_drop(
-                    cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
-                        this.drop_files(paths.paths(), window, cx)
-                    }),
-                )
-            })
+            .when(
+                !self.read_only && !self.drop_declined && !self.source,
+                |view| {
+                    view.on_drop(
+                        cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                            this.drop_files(paths.paths(), window, cx)
+                        }),
+                    )
+                },
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
@@ -6830,6 +7022,7 @@ impl Render for EditorPane {
                         .as_ref()
                         .is_some_and(|model| !model.selection.is_empty() && !model.composing());
                     has_selection
+                        && !self.source
                         && (!self.read_only
                             || (self.can_comment
                                 && self.capture_selection_comment_anchor().is_some()))
@@ -7071,105 +7264,29 @@ impl Render for EditorPane {
                         .child("Merge nonoverlapping remote changes"),
                 )
             })
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        list(self.list.clone(), move |index, window, cx| {
-                            entity.update(cx, |this, cx| this.render_block(index, window, cx))
-                        })
-                        .size_full(),
-                    )
-                    .child(
-                        canvas(
-                            move |_, _, _| (),
-                            move |bounds, (), window, cx| {
-                                let resize_entity = viewport_entity.clone();
-                                viewport_entity.update(cx, |this, cx| {
-                                    this.viewport = Some(bounds);
-                                    this.finish_pending_attachment_backup_focus(window, cx);
-                                    this.finish_reveal(window, cx);
-                                    this.finish_find_reveal(window, cx);
-                                    this.paint_drop_cursor(window);
-                                    // Shipping follows the pointer anywhere in the window
-                                    // until release, both during image resize and selection drag.
-                                    if this.resize.is_some() {
-                                        let moved = resize_entity.clone();
-                                        let finished = resize_entity.clone();
-                                        window.on_mouse_event(
-                                            move |event: &gpui::MouseMoveEvent, phase, _, cx| {
-                                                if phase == DispatchPhase::Bubble {
-                                                    moved.update(cx, |this, cx| {
-                                                        this.resize_move(event.position.x, cx)
-                                                    });
-                                                }
-                                            },
-                                        );
-                                        window.on_mouse_event(
-                                            move |_: &gpui::MouseUpEvent, phase, _, cx| {
-                                                if phase == DispatchPhase::Bubble {
-                                                    finished.update(cx, |this, cx| {
-                                                        this.resize_commit(cx)
-                                                    });
-                                                }
-                                            },
-                                        );
-                                    }
-                                    if this.dragging {
-                                        let drag_moved = resize_entity.clone();
-                                        let drag_up = resize_entity.clone();
-                                        window.on_mouse_event(
-                                            move |event: &gpui::MouseMoveEvent, phase, _, cx| {
-                                                if phase == DispatchPhase::Bubble {
-                                                    drag_moved.update(cx, |this, cx| {
-                                                        this.handle_drag_move(event, cx)
-                                                    });
-                                                }
-                                            },
-                                        );
-                                        window.on_mouse_event(
-                                            move |_: &gpui::MouseUpEvent, phase, _, cx| {
-                                                if phase == DispatchPhase::Bubble {
-                                                    drag_up.update(cx, |this, _| {
-                                                        this.dragging = false;
-                                                        this.drag_scroll = None;
-                                                    });
-                                                }
-                                            },
-                                        );
-                                    }
-                                });
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    ),
-            )
+            .child(body)
             .children(menu.map(gpui::deferred))
             .children(mentions.map(gpui::deferred))
             .children(spell_popup.map(gpui::deferred))
-            .child(
-                canvas(
-                    move |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        let focus = handler.read(cx).focus.clone();
-                        window.handle_input(
-                            &focus,
-                            crate::zoom::ZoomedInput(ElementInputHandler::new(bounds, handler)),
-                            cx,
-                        );
-                    },
+            .when(accepts_input, |view| {
+                view.child(
+                    canvas(
+                        move |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            let focus = handler.read(cx).focus.clone();
+                            window.handle_input(
+                                &focus,
+                                crate::zoom::ZoomedInput(ElementInputHandler::new(bounds, handler)),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full()
+                    .top_0()
+                    .left_0(),
                 )
-                .absolute()
-                .size_full()
-                .top_0()
-                .left_0(),
-            )
+            })
     }
 }
 
@@ -7280,6 +7397,47 @@ pub(super) fn normalize_stored_prosemirror(body: Arc<str>) -> Arc<str> {
         EMPTY_PROSEMIRROR_DOC.into()
     } else {
         body
+    }
+}
+
+/// A stored body as the editor's document: Markdown source lines, or rich ProseMirror nodes.
+pub(super) fn stored_document(
+    source: bool,
+    format: &str,
+    body: Arc<str>,
+    title: Option<&str>,
+) -> Result<Document, String> {
+    if source {
+        return markdown_source::source_document(&markdown_source::stored_markdown(
+            format, &body, title,
+        )?);
+    }
+    let body: Arc<str> = match format {
+        "prosemirror_json" => normalize_stored_prosemirror(body),
+        // Shipping decodes imported Markdown for display; the first rich edit saves ProseMirror
+        // JSON in its place, as shipping does.
+        "markdown" => anlg_tiptap::md_to_tiptap_json(&body)?.to_string().into(),
+        format => {
+            return Err(format!(
+                "Unsupported stored format: {format}. Original bytes retained read-only."
+            ));
+        }
+    };
+    let mut document = Document::parse(with_title(body, title))?;
+    document.ensure_image_trailing_paragraphs();
+    Ok(document)
+}
+
+/// Generated TipTap JSON (a template, the pre-meeting brief) as the editor's document.
+fn generated_document(source: bool, body: &str) -> EditResult<Document> {
+    if source {
+        markdown_source::source_document(&markdown_source::stored_markdown(
+            "prosemirror_json",
+            body,
+            None,
+        )?)
+    } else {
+        Document::parse(body.to_owned().into())
     }
 }
 

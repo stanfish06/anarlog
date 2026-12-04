@@ -913,7 +913,8 @@ fn timestamp(value: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(value).map_or(0, |at| at.timestamp_millis())
 }
 
-/// Shipping's `previewFromBody`: the text, whitespace collapsed, cut at 160 characters.
+/// Shipping's `previewFromBody`: the text, whitespace collapsed, cut at 160 characters. Notes are
+/// edited as Markdown, so ProseMirror revisions preview as the Markdown they open as.
 fn preview(body: &str, format: &str) -> String {
     fn visit(node: &Value, parts: &mut String) {
         if let Some(text) = node["text"].as_str() {
@@ -927,11 +928,12 @@ fn preview(body: &str, format: &str) -> String {
         }
     }
     let text = match serde_json::from_str::<Value>(body) {
-        Ok(doc) if format == "prosemirror_json" => {
-            let mut parts = String::new();
-            visit(&doc, &mut parts);
-            parts
-        }
+        Ok(doc) if format == "prosemirror_json" => anlg_tiptap::tiptap_json_to_md(&doc)
+            .unwrap_or_else(|_| {
+                let mut parts = String::new();
+                visit(&doc, &mut parts);
+                parts
+            }),
         _ => body.to_owned(),
     };
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
