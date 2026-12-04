@@ -1195,7 +1195,7 @@ mod tests {
                 (
                     "other".into(),
                     "prosemirror_json".into(),
-                    r#"{"type":"doc","content":[]}"#.into()
+                    r#"{"type":"doc","content":[{"type":"paragraph"}]}"#.into()
                 ),
                 (
                     "summary".into(),

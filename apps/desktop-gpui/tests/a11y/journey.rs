@@ -197,14 +197,18 @@ fn eu_trial_asks_before_processing_then_a_recorded_note_reaches_summary_and_mark
         (summary.role() == Role::MultilineTextInput
             && summary.value()?.contains("Globex offered net-60"))
         .then_some(())?;
-        let names = |role| {
-            summary
-                .items(role)
-                .into_iter()
-                .map(|node| node.label().to_owned())
+        // The summary is Markdown source: read headings and bullets from its lines.
+        let text = summary.value()?.to_owned();
+        let lines = |prefix: fn(&str) -> Option<&str>| {
+            text.lines()
+                .filter_map(prefix)
+                .map(|line| line.trim().to_owned())
                 .collect::<Vec<_>>()
         };
-        Some((names(Role::Heading), names(Role::ListItem)))
+        Some((
+            lines(|line| line.starts_with('#').then(|| line.trim_start_matches('#'))),
+            lines(|line| line.strip_prefix("- ")),
+        ))
     });
     assert!(headings.contains(&"Next steps".to_owned()), "{headings:?}");
     assert_eq!(bullets.len(), 3, "{bullets:?}");
