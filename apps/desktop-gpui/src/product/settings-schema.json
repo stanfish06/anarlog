@@ -55,6 +55,14 @@
     ],
     "default": "pdf"
   },
+  "note_view_mode": {
+    "type": "string",
+    "path": [
+      "general",
+      "note_view_mode"
+    ],
+    "default": "split"
+  },
   "export_include_memo": {
     "type": "boolean",
     "path": [

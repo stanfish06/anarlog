@@ -77,7 +77,7 @@ fn fixture(cx: &mut TestAppContext, content: Vec<Value>) -> (Fixture, &mut Visua
             document,
             return_focus: cx.focus_handle(),
         };
-        let editor = cx.new(|cx| EditorPane::new(context, init, window, cx));
+        let editor = cx.new(|cx| EditorPane::rich(context, init, window, cx));
         Harness { editor, passed }
     });
     let editor = harness.read_with(cx, |harness, _| harness.editor.clone());
@@ -733,7 +733,7 @@ fn title_and_editor_focus_transitions_preserve_cursor_and_transfer_text(cx: &mut
             document: open.note.unwrap(),
             return_focus: title.focus_handle(cx),
         };
-        let editor = cx.new(|cx| EditorPane::new(context, init, window, cx));
+        let editor = cx.new(|cx| EditorPane::rich(context, init, window, cx));
         TitleAndEditorHarness { title, editor }
     });
     let (title, editor) = harness.read_with(cx, |h, _| (h.title.clone(), h.editor.clone()));
@@ -1071,7 +1071,7 @@ fn title_enter_preserves_suffix_while_loading_and_splits_atom_only_notes(cx: &mu
             document: open.note.unwrap(),
             return_focus: title.focus_handle(cx),
         };
-        let editor = cx.new(|cx| EditorPane::new(context, init, window, cx));
+        let editor = cx.new(|cx| EditorPane::rich(context, init, window, cx));
         TitleAndEditorHarness { title, editor }
     });
     let (title, editor) = harness.read_with(cx, |h, _| (h.title.clone(), h.editor.clone()));
@@ -4558,4 +4558,206 @@ fn typing_projects_edited_and_new_blocks_synchronously_without_stale_frame_or_sc
             offset_in_item: px(120.),
         }
     );
+}
+
+/// A Markdown note editor on a stored memo saved with `format`.
+fn markdown_note<'a>(
+    cx: &'a mut TestAppContext,
+    format: &str,
+    body: &str,
+) -> (
+    Entity<EditorPane>,
+    RuntimeHandle,
+    tempfile::TempDir,
+    &'a mut VisualTestContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(crate::ui::theme::UiFonts::init);
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, ready) = RuntimeHandle::start(Profile {
+        database: directory.path().join("library.sqlite"),
+    })
+    .unwrap();
+    block_on(ready.receive()).unwrap();
+    let open = block_on(runtime.create_note("Plan".into()).unwrap().receive()).unwrap();
+    let session = open.summary.id.clone();
+    let input = desktop_runtime::SaveDocument {
+        base: open.note.unwrap(),
+        body: body.into(),
+    };
+    let saved = match format {
+        "markdown" => runtime.save_markdown_document(input),
+        _ => runtime.save_document(input),
+    };
+    let document = block_on(saved.unwrap().receive()).unwrap();
+    let context = LaneContext {
+        runtime: runtime.clone(),
+    };
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let init = EditorInit {
+            session_id: session,
+            document,
+            return_focus: cx.focus_handle(),
+        };
+        EditorPane::new(context, init, window, cx)
+    });
+    settle(cx, |cx| {
+        editor.read_with(cx, |editor, _| editor.is_loaded())
+    });
+    (editor, runtime, directory, cx)
+}
+
+fn stored(
+    runtime: &RuntimeHandle,
+    editor: &Entity<EditorPane>,
+    cx: &mut VisualTestContext,
+) -> DocumentSnapshot {
+    let (id, session) = editor.read_with(cx, |editor, _| {
+        (
+            editor.init.document.id.clone(),
+            editor.init.session_id.clone(),
+        )
+    });
+    block_on(
+        runtime
+            .load_document(id, Some(session), desktop_runtime::CancellationToken::new())
+            .unwrap()
+            .receive(),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn secondary(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
+    }
+}
+
+#[gpui::test]
+fn a_prosemirror_note_opens_as_markdown_source_without_writing(cx: &mut TestAppContext) {
+    let body = json!({"type": "doc", "content": [
+        {"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Plan"}]},
+        {"type": "paragraph", "content": [
+            {"type": "text", "text": "Ship "},
+            {"type": "text", "marks": [{"type": "bold"}], "text": "Friday"}
+        ]}
+    ]})
+    .to_string();
+    let (editor, runtime, _directory, cx) = markdown_note(cx, "prosemirror_json", &body);
+    let before = stored(&runtime, &editor, cx);
+    assert_eq!(
+        editor
+            .read_with(cx, |editor, _| editor.document_body())
+            .as_deref(),
+        Some("## Plan\n\nShip **Friday**")
+    );
+    settle(cx, |cx| {
+        editor.read_with(cx, |editor, _| !editor.is_dirty())
+    });
+    let after = stored(&runtime, &editor, cx);
+    assert_eq!(after.body_format.as_ref(), "prosemirror_json");
+    assert!(after.same_revision_content(&before));
+    drop(editor);
+    block_on(runtime.shutdown()).unwrap();
+}
+
+#[gpui::test]
+fn typing_in_a_note_saves_markdown_text(cx: &mut TestAppContext) {
+    let (editor, runtime, _directory, cx) = markdown_note(
+        cx,
+        "prosemirror_json",
+        r#"{"type":"doc","content":[{"type":"paragraph"}]}"#,
+    );
+    frame(cx);
+    // Input rules stay off in source: "# " and "- [ ] " are typed as text.
+    cx.simulate_input("# Plan");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("- [ ] Ship **it**");
+    let flush = editor.update(cx, |editor, _| editor.flush());
+    settle(cx, |_| true);
+    block_on(flush).unwrap().unwrap();
+    let saved = stored(&runtime, &editor, cx);
+    assert_eq!(saved.body_format.as_ref(), "markdown");
+    assert_eq!(saved.body.as_ref(), "# Plan\n- [ ] Ship **it**");
+    drop(editor);
+    block_on(runtime.shutdown()).unwrap();
+}
+
+#[gpui::test]
+fn mode_keys_switch_views_remember_the_choice_and_read_only_notes_preview(cx: &mut TestAppContext) {
+    use super::source::{ViewMode, ViewModes};
+    let (editor, runtime, _directory, cx) = markdown_note(cx, "markdown", "# Plan");
+    frame(cx);
+    let mode = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, cx| editor.view_mode(cx));
+    assert_eq!(mode(cx), ViewMode::Split);
+    let (toggle_preview, toggle_split) = (secondary("e"), secondary("\\"));
+    for (keys, expected) in [
+        (&toggle_preview, ViewMode::Preview),
+        (&toggle_preview, ViewMode::Split),
+        (&toggle_split, ViewMode::Edit),
+        (&toggle_preview, ViewMode::Preview),
+        // Back to the last editing mode, not to Split.
+        (&toggle_preview, ViewMode::Edit),
+        (&toggle_split, ViewMode::Split),
+        (&toggle_split, ViewMode::Edit),
+    ] {
+        cx.simulate_keystrokes(keys);
+        frame(cx);
+        assert_eq!(mode(cx), expected, "after {keys}");
+    }
+    settle(cx, |_| {
+        block_on(super::source::stored_view_mode(&runtime)).unwrap() == Some(ViewMode::Edit)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.lock_read_only(super::EditorReadOnlyReason::ExternalReadOnly, cx)
+    });
+    frame(cx);
+    assert_eq!(mode(cx), ViewMode::Preview);
+    // A read-only note leaves the mode keys alone.
+    cx.simulate_keystrokes(&toggle_preview);
+    assert_eq!(cx.update(|_, cx| ViewModes::get(cx).mode), ViewMode::Edit);
+    drop(editor);
+    block_on(runtime.shutdown()).unwrap();
+}
+
+#[gpui::test]
+fn concurrent_markdown_edits_to_different_lines_merge(cx: &mut TestAppContext) {
+    let (editor, runtime, _directory, cx) = markdown_note(cx, "markdown", "alpha\nbeta\ngamma");
+    let base = stored(&runtime, &editor, cx);
+    block_on(
+        runtime
+            .save_markdown_document(desktop_runtime::SaveDocument {
+                base,
+                body: "alpha\nbeta\ngamma remote".into(),
+            })
+            .unwrap()
+            .receive(),
+    )
+    .unwrap();
+    // The focused editor holds the remote revision back instead of reloading under the caret.
+    settle(cx, |cx| {
+        editor.read_with(cx, |editor, _| editor.has_external())
+    });
+    editor.update(cx, |editor, cx| {
+        let model = editor.model.as_mut().unwrap();
+        let before = model.revision;
+        // The end of "alpha": the first line's text starts at position 1.
+        let result = model.replace(6..6, " local");
+        editor.edited(before, result, cx);
+        editor.merge_external(cx);
+    });
+    settle(cx, |cx| {
+        editor.read_with(cx, |editor, _| !editor.has_external())
+    });
+    let flush = editor.update(cx, |editor, _| editor.flush());
+    settle(cx, |_| true);
+    block_on(flush).unwrap().unwrap();
+    let saved = stored(&runtime, &editor, cx);
+    assert_eq!(saved.body_format.as_ref(), "markdown");
+    assert_eq!(saved.body.as_ref(), "alpha local\nbeta\ngamma remote");
+    drop(editor);
+    block_on(runtime.shutdown()).unwrap();
 }

@@ -16,6 +16,7 @@ mod pane;
 pub mod persistence;
 mod sequence;
 mod services;
+pub mod source;
 pub(crate) mod surface;
 mod tasks;
 pub mod title;
