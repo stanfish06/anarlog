@@ -435,14 +435,13 @@ pub async fn apply(
             if count == 0 {
                 continue;
             }
-            let next = anlg_tiptap::md_to_tiptap_json(&replaced)
-                .map_err(failure)?
-                .to_string();
+            // The corrected text is Markdown; it is stored as Markdown (see
+            // `update_summary_document`) instead of round-tripping through TipTap JSON.
             summary_updates.push((
                 text(row, "id"),
                 text(row, "body"),
                 text(row, "body_format"),
-                next,
+                replaced.clone(),
             ));
             let summary_title = Some(text(row, "title").trim().to_owned())
                 .filter(|t| !t.is_empty())
@@ -756,11 +755,8 @@ async fn plan_move(
             source_markdown.trim().to_owned()
         }
     });
-    let next_note = merged
-        .as_deref()
-        .map(|merged| anlg_tiptap::md_to_tiptap_json(merged).map(|doc| doc.to_string()))
-        .transpose()
-        .map_err(failure)?;
+    // The merged note is Markdown and is stored as such.
+    let next_note = merged.clone();
     let current = target_markdown.trim().to_owned();
     let moved = format!(
         "Moved from “{}”, which is left empty: {} summaries, {} transcripts, {} action items",
@@ -818,6 +814,7 @@ pub async fn move_contents(
         );
         return Ok(result);
     }
+    // Shipping builds refuse an empty Markdown body, so the emptied note stays an empty doc.
     let empty_note = anlg_tiptap::md_to_tiptap_json("")
         .map_err(failure)?
         .to_string();
@@ -881,6 +878,7 @@ pub async fn move_contents(
                     &mut transaction,
                     target_note,
                     &to,
+                    "markdown",
                     next,
                     &now,
                 )
@@ -890,6 +888,7 @@ pub async fn move_contents(
                     &mut transaction,
                     source_note,
                     &from,
+                    "prosemirror_json",
                     &empty_note,
                     &now,
                 )
@@ -1173,6 +1172,38 @@ mod tests {
         assert!(approvals.resolve("call-move", true));
         assert_eq!(moved.await.unwrap().unwrap()["status"], "moved");
         assert_eq!(summary(&runtime).await.0, "empty");
+        // The corrected summary and merged note are stored as Markdown; the emptied source note
+        // stays an empty doc that shipping builds can open.
+        let stored = rows(
+            &runtime,
+            "SELECT id, body_format, body FROM session_documents WHERE id IN ('summary', 'empty', 'other') ORDER BY id",
+            vec![],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (text(row, "id"), text(row, "body_format"), text(row, "body")))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            stored,
+            [
+                (
+                    "empty".into(),
+                    "markdown".into(),
+                    "Agenda, edited during review".into()
+                ),
+                (
+                    "other".into(),
+                    "prosemirror_json".into(),
+                    r#"{"type":"doc","content":[]}"#.into()
+                ),
+                (
+                    "summary".into(),
+                    "markdown".into(),
+                    "Budget rejected\n".into()
+                ),
+            ]
+        );
 
         assert_eq!(
             *opened.lock().unwrap(),

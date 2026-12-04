@@ -206,12 +206,12 @@ pub async fn apply(runtime: &RuntimeHandle, id: Arc<str>) -> Result<()> {
         }
         None => return Err(failure("Summary not found")),
     };
-    let body: Arc<str> = anlg_tiptap::md_to_tiptap_json(&proposal.proposed)
-        .map_err(failure)?
-        .to_string()
-        .into();
+    // The proposal is Markdown; store it as written rather than through a lossy TipTap round trip.
     runtime
-        .save_document(SaveDocument { base, body })?
+        .save_markdown_document(SaveDocument {
+            base,
+            body: proposal.proposed.clone(),
+        })?
         .receive()
         .await
         .map_err(|error| match error {
@@ -270,7 +270,7 @@ mod tests {
             kind: SUMMARY,
             target_id: "d".into(),
             current: "Old".into(),
-            proposed: format!("New from {id}"),
+            proposed: format!("| Owner | Due |\n| --- | --- |\n| New from {id} | $x^2$ |"),
         };
         persist_chat(&runtime, propose("p1")).await.unwrap();
         persist_chat(&runtime, propose("p2")).await.unwrap();
@@ -286,17 +286,24 @@ mod tests {
         let declined = apply(&runtime, "p3".into()).await.unwrap_err().to_string();
         assert_eq!(declined, "Proposal is declined");
 
-        let body = rows(
+        // The Markdown proposal is stored verbatim, replacing the JSON summary's format.
+        let stored = rows(
             &runtime,
-            "SELECT body FROM session_documents WHERE id = 'd'".into(),
+            "SELECT body_format, body FROM session_documents WHERE id = 'd'".into(),
             vec![],
         )
         .await
-        .unwrap()[0]["body"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(body.contains("New from p1"), "{body}");
+        .unwrap();
+        assert_eq!(
+            (
+                stored[0]["body_format"].as_str(),
+                stored[0]["body"].as_str()
+            ),
+            (
+                Some("markdown"),
+                Some("| Owner | Due |\n| --- | --- |\n| New from p1 | $x^2$ |")
+            )
+        );
         let left = pending(&runtime, "s".into()).await.unwrap();
         assert_eq!(
             left.iter().map(|p| p.id.as_ref()).collect::<Vec<_>>(),

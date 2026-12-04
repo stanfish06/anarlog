@@ -2191,6 +2191,15 @@ async fn generated_imports_and_onboarding_use_the_shipping_note_id() {
             .unwrap(),
         );
     }
+    // The welcome note and an imported Markdown note are stored as written, not as TipTap JSON.
+    for (id, body) in [(&ids[0], data::WELCOME), (&ids[1], "# Hello 日本語 🚀")] {
+        let saved = data::snapshot(&runtime, id.clone()).await.unwrap();
+        let note = &saved.documents[0];
+        assert_eq!(
+            (note["body_format"].as_str(), note["body"].as_str()),
+            (Some("markdown"), Some(body))
+        );
+    }
     for id in ids {
         let saved = data::snapshot(&runtime, id.clone()).await.unwrap();
         let note = saved
@@ -2200,7 +2209,6 @@ async fn generated_imports_and_onboarding_use_the_shipping_note_id() {
             .unwrap();
         assert_eq!(note["id"], id.0.as_ref());
         assert_eq!(note["session_id"], id.0.as_ref());
-        assert_eq!(note["body_format"], "prosemirror_json");
         for summary in saved
             .documents
             .iter()
@@ -2327,6 +2335,7 @@ async fn imports_are_atomic_conflict_preserving_and_keep_opaque_documents() {
     let runtime = runtime(root.path()).await;
     let mut meeting = data::parse("md", "日本語 😀", "# Hello").unwrap().remove(0);
     let opaque = r#" { "type":"doc", "extra":{"keep":true}, "content":[{"type":"futureNode","attrs":{"value":"😀"}}] } "#;
+    meeting.documents[0]["body_format"] = json!("prosemirror_json");
     meeting.documents[0]["body"] = json!(opaque);
     let ids = data::import_meetings(&runtime, vec![meeting.clone()], CancellationToken::new())
         .await
