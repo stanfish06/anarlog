@@ -321,7 +321,7 @@ pub struct EditorPane {
     can_comment: bool,
     /// Markdown source editing (notes): one paragraph per line, saved as Markdown text.
     pub(super) source: bool,
-    preview: Option<Entity<MarkdownPreview>>,
+    pub(super) preview: Option<Entity<MarkdownPreview>>,
     /// The document root the preview last rendered.
     preview_root: Option<super::document::NodeRef>,
     /// Split-mode scroll sync: the pane under the pointer drives and the other follows.
@@ -925,10 +925,15 @@ impl EditorPane {
             ViewModes::load(&context.runtime, cx);
             cx.observe_global::<ViewModes>(|_, cx| cx.notify()).detach();
             let weak = cx.weak_entity();
+            // The list runs this handler while its state is mutably borrowed, so reading the
+            // scroll top here panics; sync once the scroll event is done.
             list.set_scroll_handler(move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.preview_drives = false;
-                    this.sync_preview(cx);
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.preview_drives = false;
+                        this.sync_preview(cx);
+                    });
                 });
             });
         }

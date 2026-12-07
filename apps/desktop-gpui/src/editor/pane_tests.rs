@@ -4761,3 +4761,59 @@ fn concurrent_markdown_edits_to_different_lines_merge(cx: &mut TestAppContext) {
     drop(editor);
     block_on(runtime.shutdown()).unwrap();
 }
+
+#[gpui::test]
+fn scrolling_the_source_in_split_mode_scrolls_the_preview(cx: &mut TestAppContext) {
+    let body = (0..200)
+        .map(|i| format!("Line {i} of the note"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (editor, runtime, _directory, cx) = markdown_note(cx, "markdown", &body);
+    frame(cx);
+    let preview_top = |cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, cx| {
+            editor
+                .preview
+                .as_ref()
+                .and_then(|preview| preview.read(cx).top_visible_line())
+        })
+    };
+    assert_eq!(preview_top(cx), Some(0));
+    // The source pane is the left half of the split; scroll over it with the wheel.
+    for _ in 0..3 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(px(80.), px(200.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-400.))),
+            ..Default::default()
+        });
+        frame(cx);
+    }
+    assert!(editor.read_with(cx, |e, _| e.list.logical_scroll_top().item_ix > 0));
+    let followed = preview_top(cx);
+    assert!(
+        followed.is_some_and(|line| line > 0),
+        "preview follows the source"
+    );
+    // Scrolling the preview (right half) back up moves the source with it.
+    let width = cx.update(|window, _| window.viewport_size().width);
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: gpui::point(width - px(80.), px(200.)),
+        ..Default::default()
+    });
+    for _ in 0..3 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(width - px(80.), px(200.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(300.))),
+            ..Default::default()
+        });
+        frame(cx);
+    }
+    assert!(preview_top(cx) < followed, "preview scrolled back up");
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.list.logical_scroll_top().item_ix),
+        preview_top(cx).unwrap(),
+        "source follows the preview"
+    );
+    drop(editor);
+    block_on(runtime.shutdown()).unwrap();
+}
