@@ -932,6 +932,7 @@ impl ApplicationView {
     fn summary_completed(&mut self, session: SessionId, title: &str, cx: &mut Context<Self>) {
         crate::meeting::automation::summary_ready(&session, title, cx);
         self.workspace.update(cx, |workspace, cx| {
+            workspace.sync_session_title(session.clone(), title, cx);
             workspace.run_automations(
                 crate::workspace::automation_runner::Trigger::NoteEnhanced,
                 session,

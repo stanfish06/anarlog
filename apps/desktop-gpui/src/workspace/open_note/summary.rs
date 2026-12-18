@@ -5,7 +5,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use desktop_runtime::{CancellationToken, DocumentId, Result, RuntimeHandle, SessionId};
+use desktop_runtime::{
+    CancellationToken, DocumentId, RenameSession, Result, RuntimeHandle, ServiceError, SessionId,
+    SessionSummary,
+};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Focusable, FontWeight, HighlightStyle, Hsla,
     MouseButton, SharedString, StyledText, Window, div, prelude::*, px, rgb,
@@ -1181,6 +1184,7 @@ impl SummaryJobs {
                 return Err(desktop_runtime::ServiceError::Cancelled);
             }
             let used_template = context.user.template.is_some();
+            let language = context.system.language.clone();
             let prefs = crate::meeting::config::preferences(&runtime).await.ok();
             let provider = prefs
                 .as_ref()
@@ -1192,7 +1196,9 @@ impl SummaryJobs {
                 .map(|p| p.text("current_llm_model"))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "unknown".to_owned());
-            let result = ai.summarize(base, context, cancellation, observer).await;
+            let result = ai
+                .summarize(base, context, cancellation.clone(), observer)
+                .await;
             crate::meeting::ai::record_enhancement_result(
                 is_auto,
                 &provider,
@@ -1201,28 +1207,8 @@ impl SummaryJobs {
                 &result,
             );
             let saved = result?;
-            let title = match runtime.read(CancellationToken::new(), move |services| async move {
-                services
-                    .executor
-                    .execute(
-                        "SELECT title FROM sessions WHERE id = ?".into(),
-                        vec![json!(id)],
-                    )
-                    .await
-                    .map_err(failure)
-            }) {
-                Ok(reply) => reply
-                    .receive()
-                    .await
-                    .ok()
-                    .and_then(|rows| {
-                        rows.first()
-                            .and_then(|row| row["title"].as_str())
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
-            };
+            let title =
+                maybe_generate_title(&runtime, &ai, id, &saved.body, language, &cancellation).await;
             Ok(SummaryOutcome::Completed {
                 document: saved.id,
                 title,
@@ -1908,7 +1894,7 @@ impl NoteView {
                     .line_height(px(30.))
                     .font_weight(FontWeight::BOLD)
                     .map(|view| {
-                        if title.trim().is_empty() {
+                        if is_untitled_title(title) {
                             view.child(pulse(
                                 div()
                                     .text_color(colors.muted_foreground.opacity(0.6))
@@ -2273,6 +2259,127 @@ struct NoteTabTarget(Option<DocumentId>);
 /// A screen centered in the note's scroll box, which pads `pt-2 pb-24`.
 fn centered() -> gpui::Div {
     div().size_full().pt_2().pb(px(96.))
+}
+
+/// Whether a stored title is still a placeholder. New notes store "Untitled Note" translated
+/// into the locale active at creation, so every supported locale's placeholder counts, not only
+/// the current one.
+pub(crate) fn is_untitled_title(title: &str) -> bool {
+    static PLACEHOLDERS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    let trimmed = title.trim();
+    if trimmed.is_empty()
+        || [
+            "untitled",
+            "untitled note",
+            "untitled event",
+            "untitled meeting",
+        ]
+        .iter()
+        .any(|placeholder| trimmed.eq_ignore_ascii_case(placeholder))
+    {
+        return true;
+    }
+    PLACEHOLDERS
+        .get_or_init(|| {
+            crate::i18n::SUPPORTED_DISPLAY_LOCALES
+                .iter()
+                .flat_map(|locale| {
+                    ["Untitled", "Untitled Note"]
+                        .map(|msgid| crate::i18n::t_for(locale, msgid).into_owned())
+                })
+                .collect()
+        })
+        .contains(trimmed)
+}
+
+async fn maybe_generate_title(
+    runtime: &RuntimeHandle,
+    ai: &crate::meeting::ai::AiServices,
+    session: SessionId,
+    summary_body: &str,
+    language: Option<String>,
+    cancellation: &CancellationToken,
+) -> String {
+    let open = match runtime.open_session(session.clone(), CancellationToken::new()) {
+        Ok(reply) => match reply.receive().await {
+            Ok(open) => open,
+            Err(_) => return String::new(),
+        },
+        Err(_) => return String::new(),
+    };
+    let current_title = open.summary.title.to_string();
+    if cancellation.is_cancelled() || !is_untitled_title(&current_title) {
+        return current_title;
+    }
+    let generated = match ai
+        .generate_title(
+            session,
+            summary_body.to_owned(),
+            language,
+            cancellation.clone(),
+        )
+        .await
+    {
+        Ok(Some(title)) if !is_untitled_title(&title) => title,
+        Ok(_) | Err(ServiceError::Cancelled) => return current_title,
+        Err(error) => {
+            tracing::warn!(%error, "note title generation failed");
+            return current_title;
+        }
+    };
+    if cancellation.is_cancelled() {
+        return current_title;
+    }
+    persist_generated_title(runtime, open.summary, &generated).await
+}
+
+async fn persist_generated_title(
+    runtime: &RuntimeHandle,
+    base: SessionSummary,
+    generated: &str,
+) -> String {
+    let session = base.id.clone();
+    let original_title = base.title.to_string();
+    let rename = |base: SessionSummary| {
+        runtime.rename_session(RenameSession {
+            base,
+            title: generated.into(),
+        })
+    };
+    match rename(base) {
+        Ok(reply) => match reply.receive().await {
+            Ok(updated) => updated.summary.title.to_string(),
+            Err(ServiceError::Conflict) => {
+                let Ok(fresh_reply) = runtime.open_session(session, CancellationToken::new())
+                else {
+                    return original_title;
+                };
+                let Ok(fresh) = fresh_reply.receive().await else {
+                    return original_title;
+                };
+                if fresh.summary.title.as_ref() != original_title {
+                    return fresh.summary.title.to_string();
+                }
+                match rename(fresh.summary) {
+                    Ok(retry) => retry
+                        .receive()
+                        .await
+                        .map(|updated| updated.summary.title.to_string())
+                        .unwrap_or(original_title),
+                    Err(_) => original_title,
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to save generated note title");
+                original_title
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%error, "failed to queue generated note title");
+            original_title
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4375,6 +4482,350 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+
+        futures::executor::block_on(runtime.shutdown()).unwrap();
+    }
+
+    #[gpui::test]
+    fn summary_generates_title_only_for_untitled_notes_and_never_overwrites_user_titles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::mpsc;
+
+        use futures::StreamExt;
+        use tokio::sync::oneshot;
+
+        cx.executor().allow_parking();
+
+        let (race_entered_tx, race_entered_rx) = mpsc::channel::<()>();
+        let (race_release_tx, race_release_rx) = oneshot::channel::<()>();
+        let race_entered_tx = Arc::new(Mutex::new(Some(race_entered_tx)));
+        let race_release_rx = Arc::new(Mutex::new(Some(race_release_rx)));
+        let seen_requests: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        struct TitleRoutingProvider {
+            seen: Arc<Mutex<HashMap<String, usize>>>,
+            race_entered_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            race_release_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        impl crate::meeting::ai::ProviderAdapter for TitleRoutingProvider {
+            fn stream(
+                &self,
+                request: crate::meeting::ai::Request,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<
+                    futures::stream::BoxStream<'static, Result<crate::meeting::ai::ProviderEvent>>,
+                >,
+            > {
+                let session = request.session.0.to_string();
+                let is_title = request
+                    .messages
+                    .iter()
+                    .any(|m| m.id == "prompt" && matches!(m.role, crate::meeting::ai::Role::User));
+                {
+                    let mut seen = self.seen.lock().unwrap();
+                    *seen.entry(session.clone()).or_default() += 1;
+                }
+                let race_entered_tx = self.race_entered_tx.clone();
+                let race_release_rx = self.race_release_rx.clone();
+                Box::pin(async move {
+                    if !is_title {
+                        return Ok(futures::stream::iter([Ok(
+                            crate::meeting::ai::ProviderEvent::Text(
+                                "## Decisions\n\n- Ship pricing page next week.".into(),
+                            ),
+                        )])
+                        .boxed());
+                    }
+                    match session.as_str() {
+                        "s-untitled" => Ok(futures::stream::iter([Ok(
+                            crate::meeting::ai::ProviderEvent::Text(
+                                "\"Q3 Pricing Review\"\nExtra explanation".into(),
+                            ),
+                        )])
+                        .boxed()),
+                        "s-blank" => Ok(futures::stream::iter([Ok(
+                            crate::meeting::ai::ProviderEvent::Text("# Weekly Sync".into()),
+                        )])
+                        .boxed()),
+                        "s-empty" => Ok(futures::stream::iter([Ok(
+                            crate::meeting::ai::ProviderEvent::Text("<EMPTY>".into()),
+                        )])
+                        .boxed()),
+                        "s-error" => Err(failure("title endpoint unavailable")),
+                        "s-race" => {
+                            if let Some(tx) = race_entered_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let rx = race_release_rx.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            Ok(futures::stream::iter([Ok(
+                                crate::meeting::ai::ProviderEvent::Text(
+                                    "Late Generated Title".into(),
+                                ),
+                            )])
+                            .boxed())
+                        }
+                        other => panic!("unexpected title request for session {other}"),
+                    }
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = desktop_runtime::RuntimeHandle::start(desktop_runtime::Profile {
+            database: directory.path().join("summary-title-gen.sqlite"),
+        })
+        .unwrap();
+        futures::executor::block_on(ready.receive()).unwrap();
+
+        let sql = |query: &'static str, params: Vec<Value>| {
+            let runtime = runtime.clone();
+            futures::executor::block_on(async move {
+                runtime
+                    .submit(move |services| async move {
+                        services
+                            .executor
+                            .execute(query.into(), params)
+                            .await
+                            .map_err(failure)
+                    })
+                    .unwrap()
+                    .receive()
+                    .await
+                    .unwrap()
+            })
+        };
+
+        let transcript_words = json!(
+            "We agreed to ship the pricing page next week after legal review. "
+                .repeat(4)
+                .split_whitespace()
+                .enumerate()
+                .map(|(index, word)| {
+                    json!({
+                        "id": format!("w-{index}"),
+                        "text": word,
+                        "start_ms": index as i64 * 100,
+                        "end_ms": index as i64 * 100 + 80,
+                        "channel": 0,
+                    })
+                })
+                .collect::<Vec<_>>()
+        )
+        .to_string();
+        let empty_body = json!({"type": "doc", "content": []}).to_string();
+        sql(
+            "INSERT OR REPLACE INTO app_settings(id,value_json) VALUES ('current_llm_provider','\"openai\"'),('current_llm_model','\"gpt-5\"')",
+            vec![],
+        );
+
+        for (sid, did, tid, title) in [
+            ("s-untitled", "d-untitled", "t-untitled", "Untitled note"),
+            ("s-blank", "d-blank", "t-blank", ""),
+            ("s-titled", "d-titled", "t-titled", "Existing Custom Title"),
+            ("s-empty", "d-empty", "t-empty", "Untitled note"),
+            ("s-error", "d-error", "t-error", "Untitled note"),
+            ("s-race", "d-race", "t-race", "Untitled note"),
+        ] {
+            sql(
+                "INSERT INTO sessions(id,title) VALUES (?,?)",
+                vec![json!(sid), json!(title)],
+            );
+            sql(
+                "INSERT INTO transcripts(id,session_id,words_json) VALUES (?,?,?)",
+                vec![json!(tid), json!(sid), json!(transcript_words)],
+            );
+            sql(
+                "INSERT INTO session_documents(id,session_id,kind,template_id,title,body_format,body) VALUES (?,?,'summary','','Summary','prosemirror_json',?)",
+                vec![json!(did), json!(sid), json!(empty_body)],
+            );
+        }
+
+        let provider: Arc<dyn crate::meeting::ai::ProviderAdapter> =
+            Arc::new(TitleRoutingProvider {
+                seen: seen_requests.clone(),
+                race_entered_tx,
+                race_release_rx,
+            });
+        let ai = Arc::new(
+            crate::meeting::ai::AiServices::new(
+                runtime.clone(),
+                Arc::new(move |_| {
+                    let provider = provider.clone();
+                    Box::pin(async move { Ok(provider) })
+                }),
+                Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) })),
+                Arc::new(|_| false),
+            )
+            .unwrap(),
+        );
+        cx.update(|cx| {
+            cx.set_global(AiViewServices {
+                ai,
+                context: context::resolver(runtime.clone()),
+                approvals: crate::meeting::tools::Approvals::default(),
+            });
+        });
+
+        let jobs = cx.new(SummaryJobs::new);
+        let completed: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let completed_sub = completed.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&jobs, move |_, event: &SummaryEvent, _| {
+                if let SummaryEvent::Completed { session, title, .. } = event {
+                    completed_sub
+                        .lock()
+                        .unwrap()
+                        .insert(session.0.to_string(), title.clone());
+                }
+            })
+        });
+
+        let wait_completed = |cx: &mut gpui::TestAppContext, session_id: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if let Some(title) = completed.lock().unwrap().get(session_id).cloned() {
+                    return title;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for summary completion of {session_id}; failed={:?}",
+                    jobs.read_with(cx, |jobs, _| jobs.failed.clone()),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let stored_title = |session_id: &str| -> String {
+            sql(
+                "SELECT title FROM sessions WHERE id = ?",
+                vec![json!(session_id)],
+            )[0]["title"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        // 1. Manual summary on "Untitled note" generates & sanitizes the title.
+        cx.update(|cx| {
+            jobs.update(cx, |jobs, cx| {
+                assert!(
+                    jobs.generate(
+                        runtime.clone(),
+                        SessionId("s-untitled".into()),
+                        Some(DocumentId("d-untitled".into())),
+                        None,
+                        SummaryTrigger::Manual,
+                        cx,
+                    )
+                    .is_started()
+                );
+            });
+        });
+        assert_eq!(wait_completed(cx, "s-untitled"), "Q3 Pricing Review");
+        assert_eq!(stored_title("s-untitled"), "Q3 Pricing Review");
+
+        // 2. Automatic summary on a blank-titled note generates the title too.
+        cx.update(|cx| {
+            jobs.update(cx, |jobs, cx| {
+                assert!(
+                    jobs.generate(
+                        runtime.clone(),
+                        SessionId("s-blank".into()),
+                        Some(DocumentId("d-blank".into())),
+                        None,
+                        SummaryTrigger::Auto { if_empty: true },
+                        cx,
+                    )
+                    .is_started()
+                );
+            });
+        });
+        assert_eq!(wait_completed(cx, "s-blank"), "Weekly Sync");
+        assert_eq!(stored_title("s-blank"), "Weekly Sync");
+
+        // 3. Already-titled note skips title generation completely.
+        cx.update(|cx| {
+            jobs.update(cx, |jobs, cx| {
+                assert!(
+                    jobs.generate(
+                        runtime.clone(),
+                        SessionId("s-titled".into()),
+                        Some(DocumentId("d-titled".into())),
+                        None,
+                        SummaryTrigger::Manual,
+                        cx,
+                    )
+                    .is_started()
+                );
+            });
+        });
+        assert_eq!(wait_completed(cx, "s-titled"), "Existing Custom Title");
+        assert_eq!(stored_title("s-titled"), "Existing Custom Title");
+        assert_eq!(seen_requests.lock().unwrap().get("s-titled"), Some(&1));
+
+        // 4. `<EMPTY>` and provider errors preserve both the saved summary and original title.
+        for (sid, did) in [("s-empty", "d-empty"), ("s-error", "d-error")] {
+            cx.update(|cx| {
+                jobs.update(cx, |jobs, cx| {
+                    assert!(
+                        jobs.generate(
+                            runtime.clone(),
+                            SessionId(sid.into()),
+                            Some(DocumentId(did.into())),
+                            None,
+                            SummaryTrigger::Manual,
+                            cx,
+                        )
+                        .is_started()
+                    );
+                });
+            });
+            assert_eq!(wait_completed(cx, sid), "Untitled note");
+            assert_eq!(stored_title(sid), "Untitled note");
+            let body = sql(
+                "SELECT body FROM session_documents WHERE id = ?",
+                vec![json!(did)],
+            )[0]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(body.contains("Ship pricing page next week."));
+        }
+
+        // 5. Concurrent user rename while title generation is in flight is never overwritten.
+        cx.update(|cx| {
+            jobs.update(cx, |jobs, cx| {
+                assert!(
+                    jobs.generate(
+                        runtime.clone(),
+                        SessionId("s-race".into()),
+                        Some(DocumentId("d-race".into())),
+                        None,
+                        SummaryTrigger::Manual,
+                        cx,
+                    )
+                    .is_started()
+                );
+            });
+        });
+        race_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("title generation should start for s-race");
+        sql(
+            "UPDATE sessions SET title = 'User Renamed', updated_at = '2099-01-01T00:00:00.000Z' WHERE id = 's-race'",
+            vec![],
+        );
+        let _ = race_release_tx.send(());
+        assert_eq!(wait_completed(cx, "s-race"), "User Renamed");
+        assert_eq!(stored_title("s-race"), "User Renamed");
 
         futures::executor::block_on(runtime.shutdown()).unwrap();
     }
