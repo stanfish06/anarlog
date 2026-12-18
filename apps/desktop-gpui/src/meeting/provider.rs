@@ -170,7 +170,7 @@ impl ProviderAdapter for HttpProvider {
             Protocol::Anthropic => (
                 format!("{base}/messages"),
                 json!({
-                    "model": model, "stream": true, "max_tokens": 8192, "system": systems,
+                    "model": model, "stream": true, "max_tokens": ANTHROPIC_MAX_TOKENS, "system": systems,
                     "messages": anthropic_messages(&request.messages),
                 }),
             ),
@@ -736,6 +736,10 @@ fn google_messages(messages: &[Message]) -> Vec<Value> {
     }
     result
 }
+
+/// Output cap for streamed Anthropic requests. Thinking tokens count against it, and Claude
+/// models that always think (Opus 5.5) ran out at 8192 while summarizing long meetings.
+const ANTHROPIC_MAX_TOKENS: u32 = 64_000;
 
 /// Gemini accepts an OpenAPI subset: no `additionalProperties` or `default`, and `enum`
 /// instead of `const`, as the AI SDK's Google provider converts them.
