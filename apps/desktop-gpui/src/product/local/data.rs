@@ -12,7 +12,7 @@ use super::failure;
 
 const WELCOME_ID: &str = "anarlog-onboarding-demo-v1";
 const SPEAKER_ONLY_IMPORTED_HUMANS_KEY: &str = "speaker_only_imported_humans";
-const WELCOME: &str = "Welcome to Anarlog 👋\n\nThis note is a quick way to see how Anarlog works.\n\nClick **Join & record** in the top-right corner. It will open a private, prerecorded demo meeting, so you don't have to worry about your camera or microphone. Anarlog will save the audio. To create a transcript and notes, choose a provider in **Settings → Transcription**; if one is not ready, Anarlog will show you a setup shortcut.\n\nWhen the video ends, Anarlog will stop listening. If transcription and intelligence are configured, it will start creating your summary automatically.";
+pub(crate) const WELCOME: &str = "Welcome to Anarlog 👋\n\nThis note is a quick way to see how Anarlog works.\n\nClick **Join & record** in the top-right corner. It will open a private, prerecorded demo meeting, so you don't have to worry about your camera or microphone. Anarlog will save the audio. To create a transcript and notes, choose a provider in **Settings → Transcription**; if one is not ready, Anarlog will show you a setup shortcut.\n\nWhen the video ends, Anarlog will stop listening. If transcription and intelligence are configured, it will start creating your summary automatically.";
 
 pub async fn complete_onboarding(runtime: &RuntimeHandle) -> Result<SessionId> {
     runtime.submit(|services| async move {
@@ -35,8 +35,8 @@ pub async fn complete_onboarding(runtime: &RuntimeHandle) -> Result<SessionId> {
                 }).to_string())],
             ));
             statements.push(statement(
-                "INSERT INTO session_documents (id,session_id,body) VALUES (?,?,?)",
-                vec![json!(id), json!(id), json!(anlg_tiptap::md_to_tiptap_json(WELCOME).map_err(failure)?.to_string())],
+                "INSERT INTO session_documents (id,session_id,body_format,body) VALUES (?,?,'markdown',?)",
+                vec![json!(id), json!(id), json!(WELCOME)],
             ));
         }
         statements.push(setting(crate::product::onboarding::NEEDED_KEY, Value::Bool(false)));
@@ -849,9 +849,9 @@ fn parse_cancellable(
             let title = first_text(&value,&["title","name","subject","meeting_title","meetingTitle","topic"]).unwrap_or(title);
             let notes = first_text(&value,&["notes","note","content","markdown","private_notes","enhanced_notes","meeting_notes"]);
             let summary = first_text(&value,&["summary","ai_summary","aiSummary","overview","synopsis"]);
-            let mut meeting = from_markdown(title, notes.unwrap_or(""))?;
+            let mut meeting = from_markdown(title, notes.unwrap_or(""));
             if let Some(summary) = summary {
-                meeting.documents.push(json!({"id":Uuid::new_v4().to_string(),"session_id":meeting.session["id"],"kind":"summary","body_format":"prosemirror_json","body":anlg_tiptap::md_to_tiptap_json(summary).map_err(failure)?.to_string()}));
+                meeting.documents.push(json!({"id":Uuid::new_v4().to_string(),"session_id":meeting.session["id"],"kind":"summary","body_format":"markdown","body":summary}));
             }
             let transcript = ["transcript","transcription","transcriptSegments","utterances","segments","sentences","dialogue"].iter().find_map(|key|value.get(*key));
             if let Some(transcript) = transcript {
@@ -872,7 +872,7 @@ fn parse_cancellable(
                 meeting.transcripts.push(json!({"id":Uuid::new_v4().to_string(),"session_id":meeting.session["id"],"source":"import","started_at_ms":0,"ended_at_ms":ended_at,"words_json":serde_json::to_string(&words).map_err(failure)?,"metadata_json":value.to_string()}));
             }
             if notes.is_none() && summary.is_none() && transcript.is_none() {
-                meeting = from_markdown(title,&format!("```json\n{}\n```",serde_json::to_string_pretty(&value).map_err(failure)?))?;
+                meeting = from_markdown(title,&format!("```json\n{}\n```",serde_json::to_string_pretty(&value).map_err(failure)?));
             }
             if let Some(attendees) = value["attendees"].as_array().or(value["participants"].as_array()) {
                 for person in attendees { meeting.participants.push(json!({"id":Uuid::new_v4().to_string(),"session_id":meeting.session["id"],"display_name":person["name"].as_str().or(person.as_str()).unwrap_or(""),"email":person["email"].as_str().unwrap_or(""),"source":"auto"})); }
@@ -894,7 +894,7 @@ fn parse_cancellable(
         }).collect();
     }
     match extension {
-        "md" | "markdown" => Ok(vec![from_markdown(title, content)?]),
+        "md" | "markdown" => Ok(vec![from_markdown(title, content)]),
         "txt" => parse(
             "json",
             title,
@@ -937,23 +937,24 @@ fn parse_cancellable(
     }
 }
 
-fn from_markdown(title: &str, content: &str) -> Result<CanonicalMeeting> {
+/// An imported Markdown note, stored as written. An empty memo stays an editable empty
+/// ProseMirror doc: shipping builds share the database and refuse an empty Markdown body.
+fn from_markdown(title: &str, content: &str) -> CanonicalMeeting {
     let id = Uuid::new_v4().to_string();
-    let mut body = anlg_tiptap::md_to_tiptap_json(content).map_err(failure)?;
-    if body["content"].as_array().is_some_and(Vec::is_empty) {
-        body["content"] = json!([{"type": "paragraph"}]);
-    }
-    Ok(CanonicalMeeting {
+    let document = if content.trim().is_empty() {
+        json!({"id":id,"session_id":id,"body_format":"prosemirror_json","body":json!({"type":"doc","content":[{"type":"paragraph"}]}).to_string()})
+    } else {
+        json!({"id":id,"session_id":id,"body_format":"markdown","body":content})
+    };
+    CanonicalMeeting {
         version: 1,
         session: json!({"id":id,"title":title,"kind":"meeting"}),
-        documents: vec![
-            json!({"id":id,"session_id":id,"body_format":"prosemirror_json","body":body.to_string()}),
-        ],
+        documents: vec![document],
         transcripts: vec![],
         participants: vec![],
         humans: vec![],
         self_human_id: None,
-    })
+    }
 }
 
 /// Shipping's `toIsoDate`: epoch seconds or milliseconds, or a date string, as an ISO instant.

@@ -1,5 +1,5 @@
 pub mod accessibility;
-mod app_link;
+pub(crate) mod app_link;
 mod attachments;
 mod clipboard;
 pub mod comment_anchors;
@@ -16,6 +16,7 @@ mod pane;
 pub mod persistence;
 mod sequence;
 mod services;
+pub mod source;
 pub(crate) mod surface;
 mod tasks;
 pub mod title;

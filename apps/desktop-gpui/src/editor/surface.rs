@@ -720,6 +720,8 @@ pub enum RowPlace {
     Body,
     Cell,
     Title,
+    /// A line of Markdown source: monospace, no block spacing.
+    Source,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -753,9 +755,22 @@ pub fn render_row(
             color: None,
         });
     }
+    let source = place == RowPlace::Source;
+    if source {
+        // Light Markdown cues: headings bold, quotes and fences muted.
+        base.font.family = crate::ui::theme::monospace_font(cx);
+        let line = row.text.trim_start();
+        if line.starts_with('#') {
+            base.font.weight = FontWeight::SEMIBOLD;
+        } else if line.starts_with('>') || line.starts_with("```") || line.starts_with("~~~") {
+            base.color = colors.muted_foreground;
+        }
+    }
     let rule = row.kind == "horizontalRule";
     // Shipping's `note-title-editor > h1:first-child`: 1.5rem / 1.875rem with 1rem below.
-    let font_size = if rule {
+    let font_size = if source {
+        14.
+    } else if rule {
         1.
     } else if title {
         24.
@@ -876,7 +891,9 @@ pub fn render_row(
     let find_entity = entity.clone();
     let find_layout = visible.clone();
     let chip_layout = visible.clone();
-    let line_height = if rule {
+    let line_height = if source {
+        22.
+    } else if rule {
         1.
     } else if title {
         30.
@@ -1034,6 +1051,7 @@ pub fn render_row(
                     .h(px(1.))
                     .bg(colors.border),
             ),
+            _ if source => view.pl(px(inset)).pr(px(inset)),
             // Padding, not margin: a list item's margin collapses out of its measured height.
             // Measured against shipping: 1rem below plus the next heading's leading.
             _ if title => view

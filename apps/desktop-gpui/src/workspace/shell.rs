@@ -791,6 +791,18 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn sync_session_title(
+        &mut self,
+        id: SessionId,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !title.trim().is_empty() {
+            self.cache_title(id, title.into());
+            cx.notify();
+        }
+    }
+
     pub fn open_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.navigate(Navigate::Open(Route::Session(id), false), cx);
     }

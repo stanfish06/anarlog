@@ -6,6 +6,7 @@ mod blockquote;
 mod r#break;
 mod code;
 mod definition;
+pub mod delete;
 pub mod emphasis;
 mod heading;
 pub mod html;
@@ -21,6 +22,7 @@ mod math;
 mod paragraph;
 mod root;
 pub mod strong;
+mod table;
 mod text;
 mod thematic_break;
 

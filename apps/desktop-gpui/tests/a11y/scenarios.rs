@@ -44,9 +44,10 @@ fn note_editor_and_title_expose_their_text_and_caret() {
     let editor = tree.root().items(Role::MultilineTextInput)[0];
     assert_eq!(editor.id, tree.focus, "{}", tree.outline());
     let text = editor.value().unwrap();
-    assert!(text.starts_with("Agenda\nRelease status"), "{text}");
+    // Notes open as Markdown source, so the editor exposes the source lines.
+    assert!(text.starts_with("## Agenda\n\n- Release status"), "{text}");
     let runs = editor.items(Role::TextRun);
-    assert_eq!(runs[0].value(), Some("Agenda\n"));
+    assert_eq!(runs[0].value(), Some("## Agenda\n"));
     // Non-ASCII text keeps one character per grapheme, as VoiceOver moves through it.
     let korean = runs
         .iter()
@@ -168,31 +169,16 @@ fn note_header_has_view_tabs_folder_and_a_more_menu() {
 }
 
 #[test]
-fn note_tasks_are_checkboxes_and_slash_commands_a_listbox() {
+fn note_tasks_stay_gfm_task_lines_in_markdown_source() {
     let app = Harness::start();
     app.open(Route::Session(SessionId("s-sync".into())));
     let tree = app.tree();
-    let open = tree.find(Role::CheckBox, "Draft the pricing FAQ");
-    assert_eq!(open.toggled(), Some(gpui::Toggled::False));
-    app.press(open.id);
-    assert_eq!(
-        app.tree()
-            .find(Role::CheckBox, "Draft the pricing FAQ")
-            .toggled(),
-        Some(gpui::Toggled::True)
-    );
-
-    app.keys(&["end", "enter", "/"]);
-    let tree = app.tree();
-    let commands = tree.find(Role::ListBox, "Commands");
-    let options = commands.items(Role::ListBoxOption);
-    assert!(options.len() > 3, "{}", commands.outline());
-    assert_eq!(
-        options
-            .iter()
-            .filter(|option| option.selected() == Some(true))
-            .count(),
-        1
+    let editor = tree.root().items(Role::MultilineTextInput)[0];
+    let text = editor.value().unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("- [ ] Draft the pricing FAQ")),
+        "{text}"
     );
 }
 

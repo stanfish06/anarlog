@@ -114,6 +114,8 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    /// Drafts are Markdown source documents, saved as Markdown text.
+    markdown: bool,
 }
 
 pub struct SaveJournal {
@@ -126,6 +128,7 @@ impl SaveJournal {
     pub async fn start(
         runtime: RuntimeHandle,
         base: DocumentSnapshot,
+        markdown: bool,
     ) -> Result<(Self, mpsc::Receiver<SaveEvent>), ServiceError> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -138,6 +141,7 @@ impl SaveJournal {
                 waiters: Vec::new(),
             }),
             wake: Condvar::new(),
+            markdown,
         });
         let guard = Arc::downgrade(&shared);
         runtime.register_owned_flush(&shared, Box::new(move || Box::pin(async move {
@@ -556,14 +560,24 @@ fn run(runtime: RuntimeHandle, shared: Arc<Shared>, mut events: mpsc::Sender<Sav
                 }
             }
         };
-        let body = draft.document.serialize_for_save().map_err(failed);
+        let body = if shared.markdown {
+            Ok(super::source::source_text(&draft.document).into())
+        } else {
+            draft.document.serialize_for_save().map_err(failed)
+        };
         let result = body.clone().and_then(|body| {
-            runtime
-                .save_document(SaveDocument { base, body })
-                .and_then(|reply| block_on(reply.receive()))
+            let input = SaveDocument { base, body };
+            if shared.markdown {
+                runtime.save_markdown_document(input)
+            } else {
+                runtime.save_document(input)
+            }
+            .and_then(|reply| block_on(reply.receive()))
         });
-        // Before acknowledging, so a flushed save has its tasks written too.
-        if let (Ok(snapshot), Ok(body)) = (&result, &body)
+        // Before acknowledging, so a flushed save has its tasks written too. Markdown task
+        // lines carry no task identity, so their action items are left as they are.
+        if !shared.markdown
+            && let (Ok(snapshot), Ok(body)) = (&result, &body)
             && let Err(error) = super::tasks::sync(&runtime, snapshot, body)
         {
             tracing::warn!(%error, "note tasks were not saved");
@@ -654,8 +668,12 @@ mod tests {
         .unwrap();
         block_on(ready.receive()).unwrap();
         let session = block_on(runtime.create_note("fixture".into()).unwrap().receive()).unwrap();
-        let (journal, _events) =
-            block_on(SaveJournal::start(runtime.clone(), session.note.unwrap())).unwrap();
+        let (journal, _events) = block_on(SaveJournal::start(
+            runtime.clone(),
+            session.note.unwrap(),
+            false,
+        ))
+        .unwrap();
         for revision in 1..=200 {
             let document = Document::parse(format!(
                 r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{{"type":"text","text":"revision {revision}"}}]}}]}}"#
@@ -687,7 +705,7 @@ mod tests {
         let base = session.note.unwrap();
         for _ in 0..3 * desktop_runtime::QUEUE_CAPACITY {
             let (journal, _events) =
-                block_on(SaveJournal::start(runtime.clone(), base.clone())).unwrap();
+                block_on(SaveJournal::start(runtime.clone(), base.clone(), false)).unwrap();
             drop(journal);
         }
         block_on(runtime.shutdown()).unwrap();
@@ -704,7 +722,7 @@ mod tests {
         let session = block_on(runtime.create_note("fixture".into()).unwrap().receive()).unwrap();
         let base = session.note.unwrap();
         let (journal, _events) =
-            block_on(SaveJournal::start(runtime.clone(), base.clone())).unwrap();
+            block_on(SaveJournal::start(runtime.clone(), base.clone(), false)).unwrap();
         let remote = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"remote"}]}]}"#;
         block_on(
             runtime
@@ -737,7 +755,7 @@ mod tests {
         let session = block_on(runtime.create_note("fixture".into()).unwrap().receive()).unwrap();
         let base = session.note.unwrap();
         let (journal, _events) =
-            block_on(SaveJournal::start(runtime.clone(), base.clone())).unwrap();
+            block_on(SaveJournal::start(runtime.clone(), base.clone(), false)).unwrap();
         let remote = block_on(runtime.save_document(SaveDocument {
             base, body: r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"remote"}]}]}"#.into(),
         }).unwrap().receive()).unwrap();
@@ -767,8 +785,12 @@ mod tests {
         .unwrap();
         block_on(ready.receive()).unwrap();
         let session = block_on(runtime.create_note("fixture".into()).unwrap().receive()).unwrap();
-        let (journal, _events) =
-            block_on(SaveJournal::start(runtime.clone(), session.note.unwrap())).unwrap();
+        let (journal, _events) = block_on(SaveJournal::start(
+            runtime.clone(),
+            session.note.unwrap(),
+            false,
+        ))
+        .unwrap();
         let (release, resume) = oneshot::channel();
         let gate = runtime
             .submit(move |_| async move {
@@ -822,8 +844,12 @@ mod tests {
         .unwrap();
         block_on(ready.receive()).unwrap();
         let session = block_on(runtime.create_note("fixture".into()).unwrap().receive()).unwrap();
-        let (journal, _events) =
-            block_on(SaveJournal::start(runtime.clone(), session.note.unwrap())).unwrap();
+        let (journal, _events) = block_on(SaveJournal::start(
+            runtime.clone(),
+            session.note.unwrap(),
+            false,
+        ))
+        .unwrap();
         let draft = Document::parse(
             r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"rev zero"}]}]}"#
                 .into(),
@@ -853,8 +879,12 @@ mod tests {
         .unwrap();
         block_on(ready.receive()).unwrap();
         let session = block_on(runtime.create_note("fixture".into()).unwrap().receive()).unwrap();
-        let (journal, _events) =
-            block_on(SaveJournal::start(runtime.clone(), session.note.unwrap())).unwrap();
+        let (journal, _events) = block_on(SaveJournal::start(
+            runtime.clone(),
+            session.note.unwrap(),
+            false,
+        ))
+        .unwrap();
         let start = Instant::now();
         let mut revision = 0;
         while start.elapsed() < Duration::from_millis(11_000) {

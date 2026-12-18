@@ -746,6 +746,7 @@ impl NoteView {
                         {
                             this.summary_editors.remove(document);
                         }
+                        this.refresh_session(cx);
                         cx.notify();
                     }
                 }
@@ -2291,6 +2292,8 @@ impl NoteView {
                         this.title
                             .update(cx, |title, cx| title.set_text(stored.to_string(), cx));
                     }
+                    this.summary_editors
+                        .retain(|_, summary| summary.editor.read(cx).is_dirty());
                     let session = Arc::new(session);
                     this.current = Some(session.clone());
                     cx.emit(NoteEvent::TitleUpdated(session));
@@ -5663,6 +5666,91 @@ mod tests {
         let kept_first = summary_editor(&note, "first", cx);
         assert_eq!(kept_first.entity_id(), dirty_first_id);
         assert!(kept_first.read_with(cx, |editor, _| editor.is_dirty()));
+    }
+
+    #[gpui::test]
+    fn summary_completed_refreshes_note_title_and_summary_heading_without_overwriting_drafts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (fixture, cx) = summary_fixture(cx, "Untitled note", &["first"]);
+        let note = fixture.note.clone();
+        let runtime = fixture.runtime.clone();
+        let session = fixture.open.summary.id.clone();
+        let first_doc = DocumentId("first".into());
+
+        let updated_titles = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let updated_sub = updated_titles.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&note, move |_, event: &NoteEvent, _| {
+                if let NoteEvent::TitleUpdated(s) = event {
+                    updated_sub
+                        .lock()
+                        .unwrap()
+                        .push(s.summary.title.to_string());
+                }
+            })
+        });
+
+        execute(
+            &runtime,
+            "UPDATE sessions SET title = 'Vendor Pricing Review', updated_at = '2099-01-01T00:00:00.000Z' WHERE id = ?",
+            vec![json!(session.0)],
+        );
+        cx.update(|_, cx| {
+            SummaryJobs::global(cx).update(cx, |_, cx| {
+                cx.emit(SummaryEvent::Completed {
+                    session: session.clone(),
+                    document: first_doc.clone(),
+                    title: "Vendor Pricing Review".into(),
+                });
+            });
+        });
+        settle(cx, |cx| {
+            note.read_with(cx, |note, cx| {
+                note.title.read(cx).buffer.text == "Vendor Pricing Review"
+            })
+        });
+        assert_eq!(
+            updated_titles.lock().unwrap().as_slice(),
+            ["Vendor Pricing Review"]
+        );
+        settle(cx, |cx| {
+            note.read_with(cx, |note, _| {
+                note.summary_editors
+                    .get(&first_doc)
+                    .and_then(|summary| summary.heading.as_deref())
+                    == Some("Vendor Pricing Review")
+            })
+        });
+
+        // An unsaved draft in the title input must never be overwritten when a summary completes.
+        note.update(cx, |note, cx| {
+            note.title.update(cx, |title, cx| {
+                title.set_text("User Draft In Progress".into(), cx)
+            });
+        });
+        execute(
+            &runtime,
+            "UPDATE sessions SET title = 'Second Generated Title', updated_at = '2099-01-01T00:00:01.000Z' WHERE id = ?",
+            vec![json!(session.0)],
+        );
+        cx.update(|_, cx| {
+            SummaryJobs::global(cx).update(cx, |_, cx| {
+                cx.emit(SummaryEvent::Completed {
+                    session,
+                    document: first_doc,
+                    title: "Second Generated Title".into(),
+                });
+            });
+        });
+        for _ in 0..10 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            note.read_with(cx, |note, cx| note.title.read(cx).buffer.text.clone()),
+            "User Draft In Progress"
+        );
     }
 
     #[gpui::test]

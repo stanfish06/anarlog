@@ -255,7 +255,7 @@ fn journal_flush_roundtrips_rich_document_and_retains_conflicting_draft() {
     let mut editor = EditorModel::new(Document::parse(rich.to_string().into()).unwrap());
     editor.replace(1..1, "Edited ").unwrap();
     let expected = editor.document.serialize_for_save().unwrap();
-    let (journal, mut events) = block_on(SaveJournal::start(runtime.clone(), base)).unwrap();
+    let (journal, mut events) = block_on(SaveJournal::start(runtime.clone(), base, false)).unwrap();
     journal.publish(editor.revision, editor.document.clone());
     block_on(journal.flush(editor.revision)).unwrap().unwrap();
     let saved = match block_on(events.next()).unwrap() {

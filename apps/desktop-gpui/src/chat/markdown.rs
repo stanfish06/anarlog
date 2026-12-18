@@ -161,7 +161,11 @@ fn parse_prose(markdown: &str) -> Vec<Block> {
         return Vec::new();
     }
     match anlg_tiptap::md_to_tiptap_json(markdown) {
-        Ok(doc) => blocks(&doc),
+        // The converter keeps blank lines as empty paragraphs; chat spacing comes from gaps().
+        Ok(doc) => blocks(&doc)
+            .into_iter()
+            .filter(|block| !matches!(block, Block::Paragraph(text) if text.text.is_empty()))
+            .collect(),
         Err(_) => vec![Block::Paragraph(Inline {
             text: markdown.trim_end().to_owned(),
             spans: Vec::new(),

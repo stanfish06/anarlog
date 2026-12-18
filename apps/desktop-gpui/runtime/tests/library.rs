@@ -268,6 +268,53 @@ async fn library_folder_projection_survives_cache_slicing_and_external_moves() {
 }
 
 #[tokio::test]
+async fn markdown_saves_store_markdown_and_keep_blank_notes_openable_by_shipping_builds() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = start(&Profile {
+        database: directory.path().join("markdown.sqlite"),
+    })
+    .await;
+    let session = runtime
+        .create_note("Markdown".into())
+        .unwrap()
+        .receive()
+        .await
+        .unwrap();
+    let markdown: Arc<str> = "| a | b |\n| --- | --- |\n| $x$ | [^1] |\n\n[^1]: Note".into();
+    let saved = runtime
+        .save_markdown_document(SaveDocument {
+            base: session.note.unwrap(),
+            body: markdown.clone(),
+        })
+        .unwrap()
+        .receive()
+        .await
+        .unwrap();
+    assert_eq!(
+        (saved.body_format.as_ref(), saved.body.as_ref()),
+        ("markdown", markdown.as_ref())
+    );
+    // Shipping builds refuse an empty Markdown body, so a blank save stores the empty doc.
+    let blank = runtime
+        .save_markdown_document(SaveDocument {
+            base: saved,
+            body: " \n".into(),
+        })
+        .unwrap()
+        .receive()
+        .await
+        .unwrap();
+    assert_eq!(
+        (blank.body_format.as_ref(), blank.body.as_ref()),
+        (
+            "prosemirror_json",
+            r#"{"type":"doc","content":[{"type":"paragraph"}]}"#
+        )
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_notes_share_the_shipping_editors_document() {
     let directory = tempfile::tempdir().unwrap();
     let profile = Profile {

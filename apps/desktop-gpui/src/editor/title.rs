@@ -49,9 +49,16 @@ pub fn ensure_first_line_title(body: &str, title: &str) -> Option<String> {
 }
 
 /// `extractFirstLineTitle`: the first block's text; `""` when it is blank but the document has
-/// text, `None` when the document has none.
+/// text, `None` when the document has none. A Markdown body's first line counts without its
+/// heading marks.
 pub fn first_line_title(body: &str) -> Option<String> {
-    let document: Value = serde_json::from_str(body).ok()?;
+    let Ok(document) = serde_json::from_str::<Value>(body) else {
+        if body.trim().is_empty() {
+            return None;
+        }
+        let first = body.lines().next().unwrap_or_default().trim();
+        return Some(first.trim_start_matches('#').trim().to_owned());
+    };
     let title = document["content"]
         .get(0)
         .map(text)

@@ -41,11 +41,16 @@ fn is_block_type(t: &str) -> bool {
             | "codeBlock"
             | "image"
             | "horizontalRule"
+            | "table"
+            | "fileAttachment"
+            | "session"
+            | "clip"
     )
 }
 
 fn is_inline_type(t: &str) -> bool {
-    matches!(t, "text" | "hardBreak" | "image") || t.starts_with("mention-")
+    matches!(t, "text" | "hardBreak" | "image" | "appLink" | "attachment")
+        || t.starts_with("mention-")
 }
 
 fn validate_node(node: &Value, path: &str, errors: &mut Vec<ValidationError>) {
@@ -249,13 +254,69 @@ fn validate_node(node: &Value, path: &str, errors: &mut Vec<ValidationError>) {
             }
         }
 
+        "table" => validate_children(node, path, errors, true, "tableRow", |t| t == "tableRow"),
+
+        "tableRow" => {
+            validate_children(node, path, errors, false, "tableCell or tableHeader", |t| {
+                matches!(t, "tableCell" | "tableHeader")
+            })
+        }
+
+        "tableCell" | "tableHeader" => {
+            validate_children(node, path, errors, true, "block node", is_block_type)
+        }
+
+        // The web schema holds one paragraph; the desktop editor writes sessions as atoms.
+        "session" => {
+            if content.len() > 1 {
+                errors.push(ValidationError {
+                    path: path.to_string(),
+                    message: "session holds at most one paragraph".to_string(),
+                });
+            }
+            validate_children(node, path, errors, false, "paragraph", |t| t == "paragraph");
+        }
+
         "text" => {
             validate_marks(node, path, errors);
         }
 
-        "hardBreak" | "horizontalRule" | "image" => {}
+        "hardBreak" | "horizontalRule" | "image" | "fileAttachment" | "clip" | "appLink"
+        | "attachment" => {}
 
         _ => {}
+    }
+}
+
+/// Checks that every child matches `allowed` (described as `expected`) and, when
+/// `required`, that there is at least one.
+fn validate_children(
+    node: &Value,
+    path: &str,
+    errors: &mut Vec<ValidationError>,
+    required: bool,
+    expected: &str,
+    allowed: impl Fn(&str) -> bool,
+) {
+    let typ = node_type(node).unwrap_or("node");
+    let content = node_content(node);
+    if required && content.is_empty() {
+        errors.push(ValidationError {
+            path: path.to_string(),
+            message: format!("{typ} must contain at least one {expected}"),
+        });
+    }
+    for (i, child) in content.iter().enumerate() {
+        let child_path = format!("{path}.content[{i}]");
+        if let Some(ct) = node_type(child)
+            && !allowed(ct)
+        {
+            errors.push(ValidationError {
+                path: child_path.clone(),
+                message: format!("{typ} child must be {expected}, got '{ct}'"),
+            });
+        }
+        validate_node(child, &child_path, errors);
     }
 }
 
@@ -381,6 +442,29 @@ mod tests {
                         "marks": [{ "type": "bold" }, { "type": "italic" }]
                     }]
                 }]
+            }),
+            json!({
+                "type": "doc",
+                "content": [
+                    {
+                        "type": "table",
+                        "content": [{
+                            "type": "tableRow",
+                            "content": [
+                                { "type": "tableHeader", "content": [{ "type": "paragraph" }] },
+                                { "type": "tableCell", "content": [{ "type": "paragraph" }] }
+                            ]
+                        }]
+                    },
+                    {
+                        "type": "paragraph",
+                        "content": [{ "type": "appLink", "attrs": { "url": "https://github.com" } }]
+                    },
+                    { "type": "session", "attrs": { "sessionId": "s" } },
+                    { "type": "session", "content": [{ "type": "paragraph" }] },
+                    { "type": "clip", "attrs": { "src": "https://youtube.com/embed/a" } },
+                    { "type": "fileAttachment", "attrs": { "name": "a.pdf" } }
+                ]
             }),
         ] {
             assert_valid(&doc);

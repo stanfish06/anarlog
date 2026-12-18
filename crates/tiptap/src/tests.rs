@@ -135,7 +135,7 @@ fn test_tiptap_to_markdown() {
 
     ***
 
-    [A ](https://example.com)[link](https://example.com)
+    [A link](https://example.com)
     ");
 }
 
@@ -450,7 +450,7 @@ fn test_complex_inline_formatting() {
     insta::assert_snapshot!(to_md(json), @r"
     Text with ***bold and italic*** combined.
 
-    **Bold with *****nested italic***** inside** normal text.
+    **Bold with *nested italic* inside** normal text.
 
     **[Bold link](https://example.com)** and *`italic code`*
     ");
@@ -520,7 +520,7 @@ fn test_links_with_special_characters() {
     });
 
     insta::assert_snapshot!(to_md(json), @r#"
-    [Link with query params](https://example.com/path?foo=bar\&baz=qux)
+    [Link with query params](https://example.com/path?foo=bar&baz=qux)
 
     [Link with fragment](https://example.com/page#section-1)
 
@@ -1170,5 +1170,256 @@ fn unicode_minus_with_markdown_punctuation_does_not_panic_or_corrupt_text() {
         }]
     });
 
-    assert_eq!(tiptap_json_to_md(&json).unwrap().trim_end(), text);
+    // `*a−*` is emphasis (`−` is Unicode punctuation), so the asterisks stay escaped.
+    let md = tiptap_json_to_md(&json).unwrap();
+    assert_eq!(md_to_tiptap_json(&md).unwrap(), json, "markdown:\n{md}");
+}
+
+/// JSON -> Markdown -> JSON must give back the same document; returns the Markdown.
+fn roundtrip(json: serde_json::Value) -> String {
+    let md = tiptap_json_to_md(&json).unwrap();
+    let back = md_to_tiptap_json(&md).unwrap();
+    assert_eq!(back, json, "markdown:\n{md}");
+    let errors = validate_tiptap_json(&back);
+    assert!(errors.is_empty(), "{errors:?}");
+    md
+}
+
+fn doc(content: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "type": "doc", "content": content })
+}
+
+fn para(content: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "type": "paragraph", "content": content })
+}
+
+#[test]
+fn note_with_strikethrough_converts() {
+    let json = doc(serde_json::json!([para(serde_json::json!([
+        { "type": "text", "text": "done", "marks": [{ "type": "strike" }] },
+        { "type": "text", "text": " and open" }
+    ]))]));
+
+    insta::assert_snapshot!(roundtrip(json), @"~~done~~ and open");
+}
+
+#[test]
+fn roundtrip_underline_and_highlight() {
+    let json = doc(serde_json::json!([para(serde_json::json!([
+        { "type": "text", "text": "under", "marks": [{ "type": "underline" }] },
+        { "type": "text", "text": " and " },
+        { "type": "text", "text": "marked", "marks": [{ "type": "bold" }, { "type": "highlight" }] },
+        { "type": "text", "text": " text", "marks": [{ "type": "highlight" }] }
+    ]))]));
+
+    insta::assert_snapshot!(roundtrip(json), @"<u>under</u> and ==**marked** text==");
+}
+
+#[test]
+fn roundtrip_overlapping_marks_nest() {
+    let json = doc(serde_json::json!([para(serde_json::json!([
+        { "type": "text", "text": "Bold with ", "marks": [{ "type": "bold" }] },
+        { "type": "text", "text": "nested italic", "marks": [{ "type": "bold" }, { "type": "italic" }] },
+        { "type": "text", "text": " inside", "marks": [{ "type": "bold" }] },
+        { "type": "text", "text": " and " },
+        { "type": "text", "text": "a link", "marks": [{ "type": "link", "attrs": { "href": "https://example.com" } }] }
+    ]))]));
+
+    insta::assert_snapshot!(roundtrip(json), @"**Bold with *nested italic* inside** and [a link](https://example.com)");
+}
+
+#[test]
+fn roundtrip_literal_markup_characters() {
+    let json = doc(serde_json::json!([
+        para(serde_json::json!([{ "type": "text", "text": "snake_case and a * b" }])),
+        para(serde_json::json!([{ "type": "text", "text": "*not italic* and ~~not struck~~" }])),
+        para(serde_json::json!([{ "type": "text", "text": "a == b == c and <u>raw</u>" }])),
+        para(serde_json::json!([{ "type": "text", "text": "1. not a list" }])),
+        para(serde_json::json!([{ "type": "text", "text": "costs $5 or $10" }]))
+    ]));
+
+    insta::assert_snapshot!(roundtrip(json), @r#"
+    snake_case and a * b
+
+    \*not italic\* and \~\~not struck\~\~
+
+    a =\= b =\= c and \<u>raw\</u>
+
+    1\. not a list
+
+    costs \$5 or \$10
+    "#);
+}
+
+#[test]
+fn roundtrip_empty_paragraphs() {
+    let json = doc(serde_json::json!([
+        { "type": "paragraph" },
+        para(serde_json::json!([{ "type": "text", "text": "a" }])),
+        { "type": "paragraph" },
+        { "type": "paragraph" },
+        para(serde_json::json!([{ "type": "text", "text": "b" }])),
+        { "type": "paragraph" }
+    ]));
+
+    assert_eq!(roundtrip(json), "\na\n\n\n\nb\n\n");
+}
+
+#[test]
+fn roundtrip_table() {
+    let cell = |typ: &str, content: serde_json::Value| serde_json::json!({ "type": typ, "content": content });
+    let json = doc(serde_json::json!([{
+        "type": "table",
+        "content": [
+            { "type": "tableRow", "content": [
+                cell("tableHeader", serde_json::json!([para(serde_json::json!([{ "type": "text", "text": "Name" }]))])),
+                cell("tableHeader", serde_json::json!([para(serde_json::json!([{ "type": "text", "text": "Notes", "marks": [{ "type": "bold" }] }]))]))
+            ]},
+            { "type": "tableRow", "content": [
+                cell("tableCell", serde_json::json!([para(serde_json::json!([{ "type": "text", "text": "a | b" }]))])),
+                cell("tableCell", serde_json::json!([
+                    para(serde_json::json!([
+                        { "type": "text", "text": "line" },
+                        { "type": "hardBreak" },
+                        { "type": "text", "text": "x|y", "marks": [{ "type": "code" }] }
+                    ])),
+                    para(serde_json::json!([{ "type": "text", "text": "second" }]))
+                ]))
+            ]},
+            { "type": "tableRow", "content": [
+                cell("tableCell", serde_json::json!([{ "type": "paragraph" }])),
+                cell("tableCell", serde_json::json!([para(serde_json::json!([{ "type": "text", "text": "end" }]))]))
+            ]}
+        ]
+    }]));
+
+    insta::assert_snapshot!(roundtrip(json), @r#"
+    | Name | **Notes** |
+    | --- | --- |
+    | a \| b | line<br>`x\|y`<br><br>second |
+    |  | end |
+    "#);
+}
+
+#[test]
+fn roundtrip_images_and_file_attachments() {
+    let json = doc(serde_json::json!([
+        { "type": "image", "attrs": {
+            "attachmentId": "0f8b7a3e-5c1d-4e2f-9a6b-1c2d3e4f5a6b",
+            "alt": "diagram",
+            "title": "Flow",
+            "editorWidth": 60
+        }},
+        { "type": "image", "attrs": { "src": "https://example.com/a.png", "editorWidth": 80 } },
+        { "type": "image", "attrs": { "sharedAttachmentId": "shared-1" } },
+        { "type": "fileAttachment", "attrs": {
+            "attachmentId": "0f8b7a3e-5c1d-4e2f-9a6b-1c2d3e4f5a6c",
+            "name": "report.pdf"
+        }},
+        { "type": "fileAttachment", "attrs": { "sharedAttachmentId": "shared-2", "name": "deck.key" } }
+    ]));
+
+    insta::assert_snapshot!(roundtrip(json), @r#"
+    ![diagram](attachment://0f8b7a3e-5c1d-4e2f-9a6b-1c2d3e4f5a6b "char-editor-width=60|Flow")
+
+    ![](https://example.com/a.png "char-editor-width=80")
+
+    ![](shared-attachment://shared-1)
+
+    [report.pdf](attachment://0f8b7a3e-5c1d-4e2f-9a6b-1c2d3e4f5a6c)
+
+    [deck.key](shared-attachment://shared-2)
+    "#);
+}
+
+#[test]
+fn roundtrip_app_link_session_and_clip() {
+    let json = doc(serde_json::json!([
+        para(serde_json::json!([
+            { "type": "text", "text": "See " },
+            { "type": "appLink", "attrs": {
+                "provider": "github",
+                "kind": "pull",
+                "url": "https://github.com/o/r/pull/12",
+                "owner": "o",
+                "repo": "r",
+                "number": 12
+            }},
+            { "type": "text", "text": " with " },
+            { "type": "mention-@", "attrs": { "id": "p1", "type": "human", "label": "Ann \"A\" Lee" } }
+        ])),
+        { "type": "session", "attrs": { "sessionId": "s1", "status": "in_progress", "checked": false },
+          "content": [para(serde_json::json!([{ "type": "text", "text": "Weekly sync" }]))] },
+        { "type": "session", "attrs": { "sessionId": "s2" } },
+        { "type": "clip", "attrs": { "src": "https://www.youtube.com/embed/abc" } }
+    ]));
+
+    insta::assert_snapshot!(roundtrip(json), @r#"
+    See <app-link data-provider="github" data-kind="pull" data-url="https://github.com/o/r/pull/12" data-owner="o" data-repo="r" data-number="12"></app-link> with <mention data-id="p1" data-type="human" data-label="Ann &quot;A&quot; Lee"></mention>
+
+    <session data-session-id="s1" data-status="in_progress" data-checked="false">Weekly sync</session>
+
+    <session data-session-id="s2"></session>
+
+    <Clip src="https://www.youtube.com/embed/abc" />
+    "#);
+}
+
+#[test]
+fn roundtrip_task_item_identity() {
+    let json = doc(serde_json::json!([{
+        "type": "taskList",
+        "content": [
+            { "type": "taskItem",
+              "attrs": { "checked": false, "status": "in_progress", "taskId": "t1", "taskItemId": "t1-item" },
+              "content": [para(serde_json::json!([{ "type": "text", "text": "Ship beta" }]))] },
+            { "type": "taskItem",
+              "attrs": { "checked": true },
+              "content": [para(serde_json::json!([{ "type": "text", "text": "Plain" }]))] }
+        ]
+    }]));
+
+    insta::assert_snapshot!(roundtrip(json), @r#"
+    - [ ] <task data-status="in_progress" data-task-id="t1" data-task-item-id="t1-item"></task>Ship beta
+    - [x] Plain
+    "#);
+}
+
+#[test]
+fn roundtrip_math_and_code_info() {
+    let json = doc(serde_json::json!([
+        { "type": "codeBlock", "attrs": { "language": "math" },
+          "content": [{ "type": "text", "text": "\\int_0^1 x\\,dx" }] },
+        { "type": "codeBlock", "attrs": { "language": "rust title=\"main.rs\"" },
+          "content": [{ "type": "text", "text": "fn main() {}" }] }
+    ]));
+
+    insta::assert_snapshot!(roundtrip(json), @r#"
+    $$
+    \int_0^1 x\,dx
+    $$
+
+    ```rust title="main.rs"
+    fn main() {}
+    ```
+    "#);
+}
+
+#[test]
+fn markdown_without_tiptap_nodes_keeps_text() {
+    let md = "Inline $a*b*c$ math[^1] and <kbd>Ctrl</kbd>.\n\n[^1]: The **note**.\n\n> [!NOTE]\n> Heads up\n\n$$\nE = mc^2\n$$\n";
+    let json = md_to_tiptap_json(md).unwrap();
+
+    insta::assert_snapshot!(tiptap_json_to_md(&json).unwrap(), @r#"
+    Inline \$a\*b\*c\$ math\[^1] and \<kbd>Ctrl\</kbd>.
+
+    \[^1]: The **note**.
+
+    > \[!NOTE]
+    > Heads up
+
+    $$
+    E = mc^2
+    $$
+    "#);
 }

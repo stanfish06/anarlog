@@ -120,6 +120,7 @@ impl NoteView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let editor = self.memo_editor()?;
+        let mode_bar = editor.read(cx).mode_bar_height();
         if !editor.read(cx).is_pristine()
             || self.brief_generating()
             || self.tabs().contains(&super::NoteTab::Transcript)
@@ -217,8 +218,9 @@ impl NoteView {
         Some(
             div()
                 .absolute()
-                // `inset-x-0 top-8` inside the memo's `px-3 pt-2` scroll box.
-                .top(px(40.))
+                // `inset-x-0 top-8` inside the memo's `px-3 pt-2` scroll box, below the source
+                // editor's mode bar so the list starts under the "Start writing..." line.
+                .top(px(40.) + mode_bar)
                 .left(px(12.))
                 .right(px(12.))
                 .flex()

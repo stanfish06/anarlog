@@ -516,37 +516,16 @@ impl AiServices {
         if (self.capture_active)(&base.session_id) {
             return Err(ServiceError::Busy);
         }
-        let body: Arc<str> = summary_document(&output.text)?.to_string().into();
-        if cancellation.is_cancelled() {
-            return Err(ServiceError::Cancelled);
-        }
+        // Stored as the provider's Markdown so tables, math and other syntax the TipTap schema
+        // lacks survive; the note editor renders Markdown directly.
         self.runtime
-            .save_document(SaveDocument { base, body })?
+            .save_markdown_document(SaveDocument {
+                base,
+                body: output.text.into(),
+            })?
             .receive()
             .await
     }
-}
-
-/// A generated summary as the editor's document, with an empty paragraph before each heading
-/// that follows content: the blank line people otherwise type between sections, which
-/// Markdown can't carry.
-pub(super) fn summary_document(markdown: &str) -> Result<Value> {
-    let mut document = anlg_tiptap::md_to_tiptap_json(markdown).map_err(failure)?;
-    if let Some(blocks) = document.get_mut("content").and_then(Value::as_array_mut) {
-        let mut spaced = Vec::with_capacity(blocks.len());
-        for block in blocks.drain(..) {
-            if block["type"] == "heading"
-                && spaced
-                    .last()
-                    .is_some_and(|previous: &Value| previous["type"] != "heading")
-            {
-                spaced.push(json!({ "type": "paragraph" }));
-            }
-            spaced.push(block);
-        }
-        *blocks = spaced;
-    }
-    Ok(document)
 }
 
 impl AiServices {
@@ -598,6 +577,93 @@ impl AiServices {
             None => Ok(output.text),
         }
     }
+
+    /// Generates a concise plaintext title from a summary using `template-app`'s title prompts.
+    /// Returns `Ok(None)` when the model signals `<EMPTY>` or produces no usable title text.
+    pub async fn generate_title(
+        &self,
+        session: SessionId,
+        enhanced_note: String,
+        language: Option<String>,
+        cancellation: CancellationToken,
+    ) -> Result<Option<String>> {
+        if enhanced_note.trim().is_empty() {
+            return Ok(None);
+        }
+        let system = anlg_template_app::render(anlg_template_app::Template::TitleSystem(
+            anlg_template_app::TitleSystem { language },
+        ))
+        .map_err(failure)?;
+        let budget = MAX_TEXT.saturating_sub(system.len() + 256);
+        let enhanced_note = truncate_utf8(&enhanced_note, budget).to_owned();
+        let prompt = anlg_template_app::render(anlg_template_app::Template::TitleUser(
+            anlg_template_app::TitleUser { enhanced_note },
+        ))
+        .map_err(failure)?;
+        let title_cancel = cancellation.child_token();
+        let raw = match tokio::time::timeout(
+            TITLE_GENERATION_TIMEOUT,
+            self.generate(
+                session,
+                system,
+                prompt,
+                None,
+                title_cancel.clone(),
+                Arc::new(|_| {}),
+            ),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                title_cancel.cancel();
+                return Err(failure("Title generation timed out."));
+            }
+        };
+        Ok(sanitize_generated_title(&raw))
+    }
+}
+
+const TITLE_GENERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_GENERATED_TITLE_CHARS: usize = 120;
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn sanitize_generated_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<empty>") {
+        return None;
+    }
+    let mut line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    line = line.trim_start_matches('#').trim();
+    loop {
+        let stripped = line
+            .strip_prefix("**")
+            .and_then(|s| s.strip_suffix("**"))
+            .or_else(|| line.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .or_else(|| line.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .or_else(|| line.strip_prefix('`').and_then(|s| s.strip_suffix('`')));
+        match stripped {
+            Some(inner) => line = inner.trim(),
+            None => break,
+        }
+    }
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.eq_ignore_ascii_case("<empty>") {
+        return None;
+    }
+    let capped: String = collapsed.chars().take(MAX_GENERATED_TITLE_CHARS).collect();
+    let capped = capped.trim().to_owned();
+    (!capped.is_empty()).then_some(capped)
 }
 
 pub fn record_enhancement_result(

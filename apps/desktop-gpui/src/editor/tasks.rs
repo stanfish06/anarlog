@@ -234,8 +234,12 @@ mod tests {
         block_on(ready.receive()).unwrap();
         let session = block_on(runtime.create_note("fixture".into()).unwrap().receive()).unwrap();
         let id = session.summary.id.0.to_string();
-        let (journal, _events) =
-            block_on(SaveJournal::start(runtime.clone(), session.note.unwrap())).unwrap();
+        let (journal, _events) = block_on(SaveJournal::start(
+            runtime.clone(),
+            session.note.unwrap(),
+            false,
+        ))
+        .unwrap();
         let save = |revision: u64, items: Vec<Value>| {
             let doc = json!({"type": "doc", "content": [{"type": "taskList", "content": items}]});
             journal.publish(revision, Document::parse(doc.to_string().into()).unwrap());

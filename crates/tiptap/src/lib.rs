@@ -2,6 +2,7 @@
 
 mod from_ast;
 mod from_md;
+mod tags;
 mod to_ast;
 mod validate;
 

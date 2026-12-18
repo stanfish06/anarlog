@@ -136,18 +136,20 @@ pub async fn rewrite_session_note_body(
     conn: &mut SqliteConnection,
     document_id: &str,
     session_id: &str,
+    body_format: &str,
     body: &str,
     now: &str,
 ) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE session_documents
-        SET body = ?, body_format = 'prosemirror_json', updated_at = ?
+        SET body = ?, body_format = ?, updated_at = ?
         WHERE id = ?
           AND session_id = ?
           AND kind = 'note'
           AND deleted_at IS NULL",
     )
     .bind(body)
+    .bind(body_format)
     .bind(now)
     .bind(document_id)
     .bind(session_id)

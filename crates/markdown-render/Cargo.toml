@@ -1,0 +1,16 @@
+[package]
+name = "markdown-render"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+markdown = { workspace = true }
+mermaid-svg = "0.8.0"
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-svg = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-types = "0.1.16"
+regex = { workspace = true }
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-default-fancy"] }
+unicode-width = { workspace = true }

@@ -6,7 +6,7 @@ use crate::{
     association::Association,
     construct_name::ConstructName,
     handle::{
-        emphasis::peek_emphasis, html::peek_html, image::peek_image,
+        delete::peek_delete, emphasis::peek_emphasis, image::peek_image,
         image_reference::peek_image_reference, inline_code::peek_inline_code,
         inline_math::peek_inline_math, link::peek_link, link_reference::peek_link_reference,
         strong::peek_strong, Handle,
@@ -165,7 +165,9 @@ impl<'a> State<'a> {
                 *top = index;
             }
 
-            if !matches!(child, Node::List(_)) {
+            // An empty paragraph is only a blank line, so it must not let two
+            // lists around it reuse a bullet and merge.
+            if !matches!(child, Node::List(_)) && !is_empty_paragraph(child) {
                 self.bullet_last_used = None;
             }
 
@@ -230,7 +232,11 @@ impl<'a> State<'a> {
             // reasonable approach: replace that eol with a space.
             // See: <https://github.com/syntax-tree/mdast-util-to-markdown/issues/15>
             if !results.is_empty() {
-                if info.before == "\r" || info.before == "\n" && matches!(child, Node::Html(_)) {
+                // Only html that could start html (flow) needs this; inline tags such as
+                // `<u>` after a hard break are left on their own line.
+                if (info.before == "\r" || info.before == "\n")
+                    && matches!(child, Node::Html(html) if starts_html_flow(&html.value))
+                {
                     // TODO Remove this check here it might not be needed since we're
                     // checking for the before info.
                     if results.ends_with('\n') || results.ends_with('\r') {
@@ -303,6 +309,10 @@ impl<'a> State<'a> {
     ) -> Result<String, Message> {
         match node {
             Node::Break(r#break) => r#break.handle(self, info, parent, node),
+            Node::Delete(delete) => delete.handle(self, info, parent, node),
+            Node::Table(table) => table.handle(self, info, parent, node),
+            Node::TableRow(table_row) => table_row.handle(self, info, parent, node),
+            Node::TableCell(table_cell) => table_cell.handle(self, info, parent, node),
             Node::Blockquote(block_quote) => block_quote.handle(self, info, parent, node),
             Node::Code(code) => code.handle(self, info, parent, node),
             Node::Definition(definition) => definition.handle(self, info, parent, node),
@@ -357,6 +367,12 @@ impl<'a> State<'a> {
     /// No real JS equivalent, but see:
     /// <https://github.com/syntax-tree/mdast-util-to-markdown/blob/main/lib/join.js>.
     fn join_defaults(&self, left: &Node, right: &Node, parent: &Node) -> Join {
+        // An empty paragraph serializes to one extra blank line, which parsers
+        // that keep blank lines (the note editors) read back as that paragraph.
+        if is_empty_paragraph(left) {
+            return Join::Lines(0);
+        }
+
         if let Node::Code(code) = right {
             if format_code_as_indented(code, self) && matches!(left, Node::List(_)) {
                 return Join::HtmlComment;
@@ -420,7 +436,9 @@ impl<'a> State<'a> {
     fn peek_node(&self, node: &Node) -> Option<char> {
         match node {
             Node::Emphasis(_) => Some(peek_emphasis(self)),
-            Node::Html(_) => Some(peek_html()),
+            Node::Delete(_) => Some(peek_delete()),
+            // Raw markdown passed through as html (such as `==`) starts with its own character.
+            Node::Html(html) => html.value.chars().next(),
             Node::ImageReference(_) => Some(peek_image_reference()),
             Node::Image(_) => Some(peek_image()),
             Node::InlineCode(_) => Some(peek_inline_code()),
@@ -572,4 +590,95 @@ impl<'a> State<'a> {
 
         Join::Break
     }
+}
+
+fn is_empty_paragraph(node: &Node) -> bool {
+    matches!(node, Node::Paragraph(paragraph) if paragraph.children.is_empty())
+}
+
+/// Whether `value` at the start of a line would open html (flow) kinds 1-6, which
+/// can interrupt a paragraph. JS: <https://spec.commonmark.org/0.31.2/#html-blocks>.
+fn starts_html_flow(value: &str) -> bool {
+    const BLOCK_NAMES: &[&str] = &[
+        "address",
+        "article",
+        "aside",
+        "base",
+        "basefont",
+        "blockquote",
+        "body",
+        "caption",
+        "center",
+        "col",
+        "colgroup",
+        "dd",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "frame",
+        "frameset",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "header",
+        "hr",
+        "html",
+        "iframe",
+        "legend",
+        "li",
+        "link",
+        "main",
+        "menu",
+        "menuitem",
+        "nav",
+        "noframes",
+        "ol",
+        "optgroup",
+        "option",
+        "p",
+        "param",
+        "pre",
+        "script",
+        "search",
+        "section",
+        "style",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "textarea",
+        "tfoot",
+        "th",
+        "thead",
+        "title",
+        "tr",
+        "track",
+        "ul",
+    ];
+
+    let Some(rest) = value.strip_prefix('<') else {
+        return false;
+    };
+    if rest.starts_with(['!', '?']) {
+        return true;
+    }
+    let name: String = rest
+        .trim_start_matches('/')
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    BLOCK_NAMES.contains(&name.as_str())
 }
